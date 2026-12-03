@@ -124,6 +124,10 @@ def test_statement_and_proof_parsing():
     assert tactics == 'have h : a + b = b + a := by\n  omega\nexact h'
     assert main.subgoals(tactics) == [('h', 'a + b = b + a', 'omega')]
     assert main.extract_tactics('have h : 1 = 1 := by rfl\nexact h', 'x') == 'have h : 1 = 1 := by rfl\nexact h'
+    plan = 'have h : x = 1 := by\n  norm_num\n\n  linarith\nhave : y = 2 := by simp\nexact h'
+    assert main.splice(plan, {0: 'omega'}) == 'have h : x = 1 := by omega\nhave : y = 2 := by simp\nexact h'
+    assert main.automation('(n : ℕ) (h₀ : n > 0)') == main.AUTO
+    assert main.automation('(x y : ℝ) (h₀ : 0 < x)')[-1] == 'nlinarith [sq_nonneg (x - y), sq_nonneg (x + y)]'
 
 
 def test_library_retrieval_and_save(tmp_path):
@@ -172,13 +176,16 @@ def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
 
 
 
-def test_ablate_scores_the_same_tokens_three_ways(tiny):
+def test_ablate_scores_the_same_tokens_four_ways(tiny):
     rows = [{'prompt': 'Prove: ', 'completion': 'theorem t : 1 = 1 := by rfl'}] * 2
     prover = tiny_prover(tiny.tok, max_latent_episodes=2)
     loss, diffs, with_blocks = ablate(prover, rows, max_len=32, max_blocks=2)
     assert with_blocks == 2 and len(diffs['latent + hypernetwork']) == 2 and all(map(math.isfinite, loss.values()))
     # head_B starts at zero: an untrained hypernetwork writes zero deltas, so it cannot change the loss
     assert loss['latent, no hypernetwork'] == pytest.approx(loss['latent + hypernetwork'])
+    # random thoughts at the same positions and step counts (replayed stop decisions) change the loss
+    assert loss['latent, random thoughts'] != pytest.approx(loss['latent + hypernetwork'], abs=1e-6)
+    assert not {'halted', 'latent'} & set(vars(prover))
     with torch.no_grad():
         prover.hyper.head_B[0].weight.normal_()
     trained, _, _ = ablate(prover, rows, max_len=32, max_blocks=2)
@@ -348,6 +355,7 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
     """Round 1 gets stuck at `b + a = a + b`; round 2 proves that state (the repeated root attempt is not
     re-verified); round 3 proves the root with the new lemma."""
     monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    monkeypatch.setattr(main, 'AUTO', ())  # these fakes would accept automation's `omega`
     calls, prompts = [], []
 
     def generate(prompt, n=1, **_):
@@ -383,6 +391,7 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
 def test_graph_search_returns_root_proved_by_its_own_subgoal(tiny, tmp_path, monkeypatch):
     """`have h : <the theorem> := by omega; exact h`: the subgoal *is* the root node."""
     monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    monkeypatch.setattr(main, 'AUTO', ())
     monkeypatch.setattr(tiny, 'generate', lambda prompt, n=1, **_: [
         {'clean': 'have h : a + b = b + a := by omega\nexact (h : a = a)', 'latent_episodes': 0, 'latent_lengths': [],
          'thoughts': torch.zeros(0, 64)}] * n)
@@ -399,6 +408,7 @@ def test_failed_attempt_keeps_its_solved_subgoal_as_a_hindsight_trace(tiny, tmp_
     """The root attempt fails but its `have` compiles: the subgoal becomes a trace under the prompt a direct attempt
     at it would get (with solved analogs, without itself as a lemma). Every prompt shows the analogs."""
     monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    monkeypatch.setattr(main, 'AUTO', ())
     analog = 'theorem zero_add_r (x : ℕ) : x + 0 = x := by\n  omega'
     memory = tmp_path / 'memory.jsonl'
     memory.write_text(json.dumps({'completion': f'```lean4\n{analog}\n```'}) + '\n')
@@ -421,6 +431,38 @@ def test_failed_attempt_keeps_its_solved_subgoal_as_a_hindsight_trace(tiny, tmp_
     assert f'Discovered.{sub}' not in trace['prompt'] and analog in trace['prompt']
     assert trace['completion'] == f'```lean4\ntheorem {sub} (a b : ℕ) : a + 0 = a := by\n  omega\n```'
     assert f'Discovered.{sub}' in library.source()
+
+
+def test_automation_closes_a_failed_have_and_the_repaired_attempt_proves_the_root(tiny, tmp_path, monkeypatch):
+    """The model's plan is right but its `have` tactic fails. Automation proves the subgoal (no trace: not the
+    model's proof), and the attempt checked again with the `have` closed by that lemma proves the root."""
+    monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    monkeypatch.setattr(tiny, 'generate', lambda prompt, n=1, **_: [
+        {'clean': 'have h1 : b + a = a + b := by bad_tactic\nexact h1.symm', 'latent_episodes': 0,
+         'latent_lengths': [], 'thoughts': torch.zeros(0, 64)}] * n)
+    calls = []
+
+    def verify(decls, preamble=''):
+        calls.append(decls)
+
+        def ok(name, text):  # automation closes only the subgoal, and only with omega
+            if name.startswith('auto'):
+                return ': b + a = a + b := by' in text and text.endswith('\n  omega')
+            return 'bad_tactic' not in text
+        return [LeanResult(ok(n, t), [] if ok(n, t) else ['line 1: failed']) for n, t in decls]
+
+    monkeypatch.setattr(main, 'verify_many', verify)
+    library = LemmaLibrary(tmp_path / 'discovered.lean')
+    proof = main.prove('theorem rp (a b : ℕ) : a + b = b + a', tiny, library, rounds=2, log=lambda *_: None)
+    auto = [t.rsplit('\n  ', 1)[1] for n, t in calls[0] if n.startswith('auto')]
+    assert len(auto) == 2 * len(main.AUTO) and set(auto) == set(main.AUTO)  # root and subgoal, one tactic each
+    sub = library.source().split('theorem Discovered.')[1].split()[0]
+    assert f'theorem Discovered.{sub} (a b : ℕ) : b + a = a + b := by\n  omega' in library.source()
+    assert proof == ('theorem Discovered.rp (a b : ℕ) : a + b = b + a := by\n'
+                     f'  have h1 : b + a = a + b := by apply Discovered.{sub} <;> assumption\n  exact h1.symm')
+    [trace] = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
+    assert f'theorem Discovered.{sub} (a b : ℕ) : b + a = a + b' in trace['prompt']  # the lemma it applies
+    assert f'apply Discovered.{sub}' in trace['completion'] and len(calls) == 2  # solved in round 1
 
 
 def test_chunked_latent_loss_and_checkpoint_mlps_match_exact_reference(tiny):

@@ -1,8 +1,11 @@
 """Do the latent episodes and the hypernetwork help? Next-token loss on verified proofs the adapter was not
-trained on, with the same weights three ways: latent off, latent on with the hypernetwork off, and both on.
-Latent blocks go where training puts them (train_bridge.cut_points), so the same tokens are scored in all
-three; a lower loss with latent on means the thoughts carry information the following tokens need. Prints
-per-token loss and the paired per-proof difference (mean and standard error) against latent off.
+trained on, with the same weights four ways: latent off, latent on with the hypernetwork off, both on, and
+both on with random thoughts. Latent blocks go where training puts them (train_bridge.cut_points), so the same
+tokens are scored in every arm. Deleting the thoughts also deletes their positions, so a lower loss with latent
+on can come from the extra positions alone; the random arm keeps the positions, step counts and norms and
+replaces only what the thoughts say (the content test of latent-CoT critiques, arXiv 2610.21182). The thoughts
+carry information the following tokens need only if real ones beat random ones. Prints per-token loss and paired
+per-proof differences (mean and standard error).
 """
 import argparse
 import json
@@ -14,12 +17,21 @@ from latent_model import HybridLatentProver
 from main import model_arguments
 from train_bridge import cut_points, encode, latent_loss
 
-ARMS = ('latent off', 'latent, no hypernetwork', 'latent + hypernetwork')
+ARMS = ('latent off', 'latent, no hypernetwork', 'latent + hypernetwork', 'latent, random thoughts')
+
+
+def randomize(z):
+    """Random directions with the norms of z."""
+    # shortcut: random directions lie off the embedding manifold; if they score worse than no thoughts,
+    # thoughts taken from another proof are the tighter control
+    r = torch.randn_like(z)
+    return r * (z.norm(dim=-1, keepdim=True) / r.norm(dim=-1, keepdim=True))
 
 
 def ablate(prover, rows, max_len=768, max_blocks=4):
     """{arm: per-token loss}, {arm: per-proof loss differences vs latent off}, proofs with latent blocks."""
     sums, diffs, with_blocks, tokens = dict.fromkeys(ARMS, 0.0), {a: [] for a in ARMS[1:]}, 0, 0
+    torch.manual_seed(0)
     try:
         with torch.no_grad():
             for row in rows:
@@ -32,13 +44,23 @@ def ablate(prover, rows, max_len=768, max_blocks=4):
                     prover.hyper.reset()
                     if arm == 'latent, no hypernetwork':  # thoughts no longer write weights
                         prover.hyper.update = lambda *args, **kw: None
+                    elif arm == 'latent + hypernetwork':  # record where each episode stops...
+                        halts = []
+                        prover.halted = lambda *a, real=prover.halted, out=halts: out.append(real(*a)) or out[-1]
+                    elif arm == 'latent, random thoughts':  # ...to stop there again while thinking noise
+                        prover.halted = lambda *a, replay=iter(halts): next(replay)
+                        prover.latent = lambda h, logits, real=prover.latent: randomize(real(h, logits))
                     loss[arm] = latent_loss(prover, embeds, comp, cuts if arm != 'latent off' else [], backward=False)
                     vars(prover.hyper).pop('update', None)
+                    vars(prover).pop('halted', None)
+                    vars(prover).pop('latent', None)
                     sums[arm] += loss[arm] * comp.shape[1]
                 for arm in ARMS[1:]:
                     diffs[arm].append(loss[arm] - loss['latent off'])
     finally:
         vars(prover.hyper).pop('update', None)
+        vars(prover).pop('halted', None)
+        vars(prover).pop('latent', None)
     return {a: v / max(tokens, 1) for a, v in sums.items()}, diffs, with_blocks
 
 
@@ -57,10 +79,12 @@ def main():
     prover.eval()
     loss, diffs, with_blocks = ablate(prover, rows, args.max_len)
     report = {'proofs': len(rows), 'proofs_with_latent_blocks': with_blocks, 'loss_per_token': loss}
-    for arm, d in diffs.items():
+    content = [a - b for a, b in zip(diffs['latent + hypernetwork'], diffs['latent, random thoughts'])]
+    for label, d in [*((f'{arm} minus latent off', d) for arm, d in diffs.items()),
+                     ('latent + hypernetwork minus random thoughts', content)]:
         mean = sum(d) / max(len(d), 1)
         se = math.sqrt(sum((x - mean) ** 2 for x in d) / max(len(d) - 1, 1) / max(len(d), 1))
-        report[f'{arm} minus latent off'] = {'mean': mean, 'se': se, 'proofs_better': sum(x < 0 for x in d)}
+        report[label] = {'mean': mean, 'se': se, 'proofs_better': sum(x < 0 for x in d)}
     print(json.dumps(report, indent=1))
 
 

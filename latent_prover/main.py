@@ -6,10 +6,14 @@ lemmas and two solved analogs (library.CaseMemory, verified proofs of similar st
 subgoals fail a SymPy finite check, and attempts already tried -> verify the rest, and each subgoal as a
 standalone lemma, in one Lean run -> save every compiling lemma to discovered_lemmas.lean, add subgoals
 and stuck goal states to the graph, and feed each goal's best failure back into its next attempt.
+Repair (APOLLO, Ospanov et al. 2025, arXiv 2505.05758): every new goal is also tried once with each standard
+closing tactic (AUTO) in that Lean run, and a failed attempt whose `have`s are now proved is checked again
+with each of them closed by its lemma.
 Novelty: later attempts at a goal are told its failed openings and steer their latent thoughts away from
 the earlier attempts' thoughts (HybridLatentProver.explore).
 """
 import argparse
+import itertools
 import json
 import re
 import sys
@@ -35,6 +39,9 @@ Plan the proof as `have` subgoals. To sanity-check a subgoal on small cases (n =
 complete Lean 4 proof in one ```lean4 block."""
 HAVE = re.compile(r'^([ \t]*)have\s*([^\s:]*)\s*:\s*(.+?)\s*:=\s*by\b(.*)$', re.M)
 NEXT_COMMAND = re.compile(r'\n(?=(?:theorem|lemma|example|def|end|open|namespace|section|#)\b)')
+# What closes `have`s in our verified proofs (linarith 27, omega 13, nlinarith 9, ring 8, norm_num 5,
+# positivity 4 of 114 Lean Workbook proofs), plus simp_all and Lean's SMT-style grind.
+AUTO = ('linarith', 'nlinarith', 'omega', 'norm_num', 'positivity', 'ring', 'simp_all', 'grind')
 
 
 def parse_statement(statement):
@@ -80,6 +87,27 @@ def subgoals(tactics):
     return out
 
 
+def splice(tactics, proofs):
+    """`tactics` with the j-th `have` (numbered as in subgoals) proved by the one-line tactic proofs[j]."""
+    starts = {tactics[:m.start()].count('\n'): (j, m) for j, m in enumerate(HAVE.finditer(tactics))}
+    out, block = [], None  # indentation of the `have` whose old proof lines are being dropped
+    for i, line in enumerate(tactics.splitlines()):
+        if block is not None and (not line.strip() or len(line) - len(line.lstrip()) > block):
+            continue
+        j, m = starts.get(i, (None, None))
+        block = len(m.group(1)) if j in proofs else None
+        out.append(f'{m.group(1)}have {m.group(2)} : {m.group(3)} := by {proofs[j]}' if j in proofs else line)
+    return '\n'.join(out)
+
+
+def automation(binders):
+    """Closing tactics for a goal, each checked as its own declaration: Lean elaborates them in parallel, and a
+    heartbeat timeout in one cannot stop the rest (`first | ...` does not catch runtime exceptions)."""
+    reals = ' '.join(re.findall(r'\(([^():]+?) : ℝ\)', binders)).split()[:3]
+    hints = ', '.join(f'sq_nonneg ({a} {op} {b})' for a, b in itertools.combinations(reals, 2) for op in '-+')
+    return AUTO + ((f'nlinarith [{hints}]',) if hints else ())
+
+
 def build_prompt(tok, statement, lemmas, feedback, analogs=()):
     """The chat-formatted prompt: statement, solved analogs, lemmas, feedback."""
     def chat(text):
@@ -122,18 +150,20 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
         return build_prompt(prover.tok, head + decl(node.name, node.binders, node.typ, 'sorry'),
                             helpers + library.retrieve(query), node.feedback, cases.retrieve(query) if cases else ())
 
-    def mark_proved(node, tactics, prompt=None):
+    def mark_proved(node, tactics, prompt=None, trace=True):
         # Proved by its own attempt: a (prompt, completion) training pair. Proved inside another goal's attempt:
         # hindsight relabelling (Andrychowicz et al. 2017) keeps it under the prompt a direct attempt would get,
         # built before the lemma is saved so the prompt cannot list it, so failed problems still teach their
-        # solved subgoals.
+        # solved subgoals. trace=False: proved by automation alone, not the model's proof.
         row = {'prompt': prompt or attempt_prompt(node), 'hindsight': prompt is None,
-               'completion': f'```lean4\n{decl(node.name, node.binders, node.typ, tactics)}\n```'}
+               'completion': f'```lean4\n{decl(node.name, node.binders, node.typ, tactics)}\n```'} if trace else None
         node.proved, node.lemma = True, decl(f'Discovered.{node.name}', node.binders, node.typ, tactics)
         library.save(f'Discovered.{node.name}', node.lemma)
-        with TRACES.open('a') as f:
-            f.write(json.dumps(row) + '\n')
+        if row:
+            with TRACES.open('a') as f:
+                f.write(json.dumps(row) + '\n')
 
+    auto_tried = set()
     for rnd in range(1, rounds + 1):
         nodes = graph.select(beam)
         if not nodes:
@@ -162,6 +192,10 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
                 decls.append((label, decl(label, node.binders, node.typ, tactics)))
                 decls += [(f'{label}_{j}', decl(f'{label}_{j}', node.binders, sub.typ, proof))
                           for j, (sub, proof) in enumerate(subs) if not sub.proved]
+        fresh = [(nd, automation(nd.binders)) for nd in graph.nodes.values() if not nd.proved and nd not in auto_tried]
+        auto_tried.update(nd for nd, _ in fresh)  # the root, new `have`s, and last round's stuck states
+        decls += [(f'auto{i}_{t}', decl(f'auto{i}_{t}', nd.binders, nd.typ, tac))
+                  for i, (nd, tacs) in enumerate(fresh) for t, tac in enumerate(tacs)]
         results = dict(zip([d for d, _ in decls], verify_many(decls, preamble=head + library.source()))) if decls else {}
         log(f'round {rnd}: expanded {[(nd.name, nd.depth) for nd in nodes]}, latent episodes '
             f'{[o["latent_episodes"] for o in outs_all]}, latent lengths {[o["latent_lengths"] for o in outs_all]}, '
@@ -189,6 +223,25 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
                         graph.add(graph.child_name(*restated), *restated, parent=node)
                 if node not in failed or len(res.errors) < len(results[failed[node][0]].errors):
                     failed[node] = (label, tactics)
+        auto = 0
+        for i, (nd, tacs) in enumerate(fresh):  # after the model's own proofs, which make better traces
+            tac = next((tac for t, tac in enumerate(tacs) if results[f'auto{i}_{t}'].ok), None)
+            if tac and not nd.proved:
+                mark_proved(nd, tac, trace=False)
+                auto += 1
+        # shortcut: only `have` steps are repaired; a failing final step waits for a new attempt that uses the
+        # stuck state's lemma. Splice it too (by error line) if repairs prove few roots.
+        repairs = [(node, f'fix{k}', splice(tactics, {j: f'apply Discovered.{sub.name} <;> assumption'
+                                                      for j, (sub, _) in enumerate(subs) if sub.proved}))
+                   for k, (node, _, tactics, subs, _) in enumerate(attempts) if any(sub.proved for sub, _ in subs)]
+        repairs = [r for r in repairs if not r[0].proved and graph.novel(r[0], r[2])]
+        fixed = verify_many([(lb, decl(lb, nd.binders, nd.typ, t)) for nd, lb, t in repairs],
+                            preamble=head + library.source()) if repairs else []
+        for (nd, _, t), res in zip(repairs, fixed):
+            if res.ok and not nd.proved:
+                mark_proved(nd, t)  # its prompt now lists the lemmas the repair applies
+        log(f'  automation proved {auto}/{len(fresh)} new goals, '
+            f'repairs ok {sum(r.ok for r in fixed)}/{len(fixed)}')
         for node, (label, tactics) in failed.items():
             node.feedback = (failure_note(node.binders, node.typ, tactics, results[label])
                              + '\nOpenings already tried for this goal, all failed. Start differently:\n'

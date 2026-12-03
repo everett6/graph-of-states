@@ -18,7 +18,7 @@ of earlier failed attempts (novelty search).
 | `main.py` | Search loop: pick goals → retrieve → candidates → finite check → Lean → grow the graph, save lemmas, feed errors back |
 | `evaluate.py` | Pass rate on a Lean task file (e.g. `../data/lean/minif2f-test.jsonl`), fresh lemma library per problem, resumable; verified proofs become training traces |
 | `conjecture.py` | The prover poses its own theorems from two remembered ones, Lean screens them (ill-formed, trivial or already in Mathlib, refuted, duplicate), survivors go to the search; proofs become lemmas, seeds and traces |
-| `ablate.py` | Held-out loss with latent off, latent without the hypernetwork, and both on (same weights, same tokens): do they help? |
+| `ablate.py` | Held-out loss with latent off, latent without the hypernetwork, both on, and both on with random thoughts (same weights, same tokens): do they help, and is it what the thoughts say? |
 | `train_bridge.py` | QLoRA (PEFT): trains the bridge, the hypernetwork, `<bot>/<eot>` and rank-16 LoRA, with TBPTT every 2 latent steps |
 | `test_prover.py` | Dry-run tests (CPU tiny model, Lean, GPU) |
 
@@ -145,6 +145,15 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 - **Hindsight traces.** A subgoal that Lean verifies inside another goal's attempt is written to the traces
   too (`"hindsight": true`), under the prompt a direct attempt at it would get. Failed problems then still
   give training data for the subgoals they solved (hindsight relabelling, Andrychowicz et al. 2017).
+- **Repair (APOLLO, Ospanov et al. 2025).** Every new goal (the root, each `have`, each stuck state) is
+  also tried once with standard closing tactics (`main.AUTO`: linarith, nlinarith, omega, norm_num,
+  positivity, ring, simp_all, grind, plus nlinarith with `sq_nonneg` hints on real variables). They are what
+  closes `have`s in our own verified proofs. Each tactic is its own declaration, so Lean elaborates them in
+  parallel and a heartbeat timeout in one cannot stop the rest (`first | ...` does not catch it). A failed
+  attempt with a `have` now proved is checked again with each proved `have` closed by
+  `apply Discovered.<lemma> <;> assumption`. APOLLO reports 63.1% → 75.0% on miniF2F-test for a 7B prover from
+  isolating, auto-solving and re-querying sub-lemmas; our gain is measured by the queued A/B arm D.
+  Automation-only proofs are not written to the traces (they are not the model's proofs).
 - **Lean header.** Every check runs under `set_option maxHeartbeats 400000`, the miniF2F/DeepSeek-Prover
   header's limit (Lean's default is 200000). Round logs count samples cut off at `max_new_tokens`.
 - **Latent loop.** Every row of a batch uses exactly one KV-cache position per step: a sampled token, a forced
