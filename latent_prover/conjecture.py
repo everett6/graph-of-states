@@ -50,6 +50,7 @@ PROMPT = """Here are two Lean 4 theorems:
 
 {move} Write one new theorem that you believe is true, that restates neither of them, and that is not \
 already in Mathlib. Give only the statement, ending in `:= by sorry`, in one ```lean4 block."""
+START = '```lean4\ntheorem '  # reply starts in the Lean block: its prose plan alone overran 384 tokens
 EASY = 'first | (simp; done) | omega | (norm_num; done) | linarith | exact?'  # exact?: already in Mathlib
 
 
@@ -100,7 +101,8 @@ class Moves:
 def screen(cands, opens='', heartbeats=40000):
     """One Lean run for all candidates -> verdict per (binders, type): 'ill-formed', 'trivial', 'refuted'
     or 'open' (worth a proof attempt)."""
-    decls = [(f'screen{i}_{kind}', f'set_option maxHeartbeats {heartbeats} in\n'
+    # autoImplicit off: a statement must declare its variables (the model often leaves some free)
+    decls = [(f'screen{i}_{kind}', f'set_option maxHeartbeats {heartbeats} in set_option autoImplicit false in\n'
               f'theorem screen{i}_{kind} {b} : {t} := by\n  {tactic}')
              for i, (b, t) in enumerate(cands) for kind, tactic in (('easy', EASY), ('refute', 'plausible'))]
     results = dict(zip([name for name, _ in decls], verify_many(decls, preamble=opens))) if decls else {}
@@ -130,11 +132,11 @@ def conjecture_round(prover, pool, seen, library, moves, rng, n=4, opens='', pro
     survivors. Proved ones join the pool. Returns one record per candidate."""
     seed = rng.choice(pool)
     other, move = remote(seed, pool, rng), moves.pick()
-    outs = prover.generate(chat(prover.tok, PROMPT.format(a=seed, b=other, move=MOVES[move])), n=n,
-                           max_new_tokens=384, temperature=1.0)
+    outs = prover.generate(chat(prover.tok, PROMPT.format(a=seed, b=other, move=MOVES[move])) + START, n=n,
+                           max_new_tokens=160, temperature=1.0)
     records, cands = [], []
     for out in outs:
-        parsed = parse_conjecture(out['clean'])
+        parsed = parse_conjecture(START + out['clean'])
         # shortcut: exact text match after whitespace normalisation; a renamed variable passes as new
         verdict = 'unparsed' if parsed is None else 'duplicate' if state_key(*parsed) in seen else None
         if parsed:

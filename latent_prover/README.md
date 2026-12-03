@@ -242,7 +242,8 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
   mastered or hopeless ones ([Ten et al. 2021](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8514490/)), so a move
   is sampled in proportion to the recent change in how often it yields a conjecture the prover then proves
   (learning progress, as in Oudeyer's goal-exploration agents and the "hard but provable" target of
-  [Minimo](https://arxiv.org/abs/2407.00695)). Lean screens every candidate in one run: it must elaborate; a
+  [Minimo](https://arxiv.org/abs/2407.00695)). The reply starts inside the Lean block (planning in prose first used up the token budget). Lean screens
+  every candidate in one run: it must elaborate with every variable declared (`autoImplicit false`); a
   cheap tactic or `exact?` proving it means trivial or already in Mathlib (the
   [LeanConjecturer](https://arxiv.org/abs/2506.22005) novelty test); `plausible` finding a counterexample
   refutes it; a repeat of an earlier statement is dropped. Survivors go to the graph search, and proofs become

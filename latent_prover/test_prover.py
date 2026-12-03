@@ -214,9 +214,8 @@ def test_conjecture_round_screens_proves_and_remembers(monkeypatch):
         tok = types.SimpleNamespace(chat_template=None)
 
         def generate(self, prompt, n, **kw):
-            assert 'theorem s1' in prompt and 'theorem s2' in prompt
-            return [{'clean': f'```lean4\ntheorem c (n : ℕ) : n + {k} ≥ {k} := by sorry\n```'} for k in (1, 1, 2)] + [
-                {'clean': 'nonsense'}]
+            assert 'theorem s1' in prompt and 'theorem s2' in prompt and prompt.endswith(conjecture.START)
+            return [{'clean': f'c (n : ℕ) : n + {k} ≥ {k} := by sorry\n```'} for k in (1, 1, 2)] + [{'clean': 'nonsense'}]
     monkeypatch.setattr(conjecture, 'screen', lambda cands, opens: ['open', 'trivial'][:len(cands)])
     monkeypatch.setattr(conjecture.main, 'prove', lambda statement, *a, **kw: f'{statement} := by omega')
     pool, seen, moves = ['theorem s1 (x : ℕ) : x ≤ x + 1', 'theorem s2 (y : ℤ) : y * y ≥ 0'], set(), conjecture.Moves(random.Random(0))
@@ -228,10 +227,11 @@ def test_conjecture_round_screens_proves_and_remembers(monkeypatch):
 
 @pytest.mark.skipif(not (LEAN_PROJECT / 'lake-manifest.json').exists(), reason='no Lean project')
 def test_lean_screen_on_mathlib():
-    """Real Lean: a trivial, an ill-formed, a false (plausible finds n = 2) and an open statement."""
+    """Real Lean: trivial, ill-formed, false (plausible finds n = 2), open, and one with an undeclared variable."""
     cands = [('(n : ℕ)', 'n + 0 = n'), ('(n : ℕ)', 'n + = 2'), ('(n : ℕ) (h : 2 ≤ n)', 'n ^ 2 < 2 ^ n'),
-             ('(n : ℕ) (h : 5 ≤ n)', 'n ^ 2 < 2 ^ n')]
-    assert conjecture.screen(cands, 'open BigOperators Real Nat Topology Rat') == ['trivial', 'ill-formed', 'refuted', 'open']
+             ('(n : ℕ) (h : 5 ≤ n)', 'n ^ 2 < 2 ^ n'), ('(d : ℕ)', 'd ∣ x * d + 1 → d = 1')]
+    assert conjecture.screen(cands, 'open BigOperators Real Nat Topology Rat') == [
+        'trivial', 'ill-formed', 'refuted', 'open', 'ill-formed']  # last: x is never declared
 
 def latent_blocks(ids, prover):
     """Lengths of every <bot> L..L <eot> block in an id list."""
