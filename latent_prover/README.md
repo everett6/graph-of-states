@@ -14,7 +14,7 @@ of earlier failed attempts (novelty search).
 | `search.py` | Graph of proof states with a count-based novelty bonus; Lean goal state → theorem statement |
 | `verifier.py` | Lean 4 + Mathlib check: a persistent `lean --server` that loads Mathlib once, else `lake env lean --stdin --json` (both sandboxed) |
 | `tools.py` | Sandboxed `<sympy>` execution; finite counterexample check (n = 1..5) for simple Lean conjectures |
-| `library.py` | BM25 over Mathlib theorem signatures + `discovered_lemmas.lean`; top 10 go into the prompt |
+| `library.py` | BM25 over `discovered_lemmas.lean`, and `CaseMemory`: verified proofs from earlier runs, the two closest go into the prompt as solved analogs |
 | `main.py` | Search loop: pick goals → retrieve → candidates → finite check → Lean → grow the graph, save lemmas, feed errors back |
 | `evaluate.py` | Pass rate on a Lean task file (e.g. `../data/lean/minif2f-test.jsonl`), fresh lemma library per problem, resumable; verified proofs become training traces |
 | `conjecture.py` | The prover poses its own theorems from two remembered ones, Lean screens them (ill-formed, trivial or already in Mathlib, refuted, duplicate), survivors go to the search; proofs become lemmas, seeds and traces |
@@ -88,8 +88,6 @@ python train_bridge.py --data traces.jsonl --out bridge_ckpt
 python main.py "theorem foo ..." --adapter bridge_ckpt
 ```
 
-The first run builds `mathlib_signatures.txt` (about 188k signatures, cached).
-
 Benchmark, with latent thinking on and off (`--entropy-threshold 1e9` turns it off):
 
 ```bash
@@ -137,6 +135,18 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 
 ## How the pieces work
 
+- **Solved analogs (`library.CaseMemory`).** `evaluate.py --cases <traces.jsonl>` shows each prompt the two
+  verified proofs whose statements are closest to the goal (BM25), as worked examples: people solve a new
+  problem by recalling a solved one of the same form (Gick & Holyoak 1980). Use training traces only, never
+  benchmark traces. This replaced ten retrieved Mathlib signatures: on our verified proofs those recalled 6 of
+  the 232 Mathlib names the proofs use, because hypothesis names like `h₀ h₁` matched unrelated lemmas; two
+  analogs from 84 Lean Workbook proofs contained 24% of the names a miniF2F proof uses (two random proofs: 12%).
+  Whether that raises the pass rate is not measured yet.
+- **Hindsight traces.** A subgoal that Lean verifies inside another goal's attempt is written to the traces
+  too (`"hindsight": true`), under the prompt a direct attempt at it would get. Failed problems then still
+  give training data for the subgoals they solved (hindsight relabelling, Andrychowicz et al. 2017).
+- **Lean header.** Every check runs under `set_option maxHeartbeats 400000`, the miniF2F/DeepSeek-Prover
+  header's limit (Lean's default is 200000). Round logs count samples cut off at `max_new_tokens`.
 - **Latent loop.** Every row of a batch uses exactly one KV-cache position per step: a sampled token, a forced
   token (`<eot>` or tool output), or a latent vector `LatentBridge(h)`. The 4 candidates therefore share one cache
   with no padding. The token after `<eot>` is always sampled, which prevents back-to-back episodes. There are at
@@ -255,8 +265,8 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 - Removed: the looped block and the context compressor, never trained or measured.
 - Signature parsing is regex-based. Pattern-matching declarations get truncated signatures, which is fine for retrieval.
 - Without bubblewrap, `<sympy>` code runs with CPU and memory limits only.
-- RAM: the prover process holds about 1.75 GB of ordinary memory, of which the Mathlib signatures and
-  their BM25 index are about 190 MB; the rest is PyTorch and the CUDA runtime, already compiled code. The model
+- RAM: the prover process held about 1.75 GB of ordinary memory, about 190 MB of it the Mathlib signature
+  index, now removed; the rest is PyTorch and the CUDA runtime, already compiled code. The model
   weights live on the GPU and Lean is native code, so rewriting Python parts in C++ would save little. The
   out-of-memory risk on this machine comes from everything else running beside it (swap was full).
 

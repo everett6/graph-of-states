@@ -20,11 +20,11 @@ from ablate import ablate  # noqa: E402
 import conjecture  # noqa: E402
 import latent_model  # noqa: E402
 from latent_model import BOT, EOT, LATENT, HybridLatentProver, load_tokenizer  # noqa: E402
-from library import HERE, LemmaLibrary, signatures  # noqa: E402
+from library import HERE, CaseMemory, LemmaLibrary, signatures  # noqa: E402
 import main  # noqa: E402
 from search import ProofGraph, goal_to_statement  # noqa: E402
 from tools import finite_check, run_sympy  # noqa: E402
-from train_bridge import train  # noqa: E402
+from train_bridge import checkpoint_mlps, completion_entropy, encode, latent_loss, train  # noqa: E402
 import verifier  # noqa: E402
 from verifier import LEAN_PROJECT, LeanResult, LeanServer, verify_many  # noqa: E402
 
@@ -63,6 +63,7 @@ def test_high_entropy_triggers_bot_latent_eot(tiny):
         assert ids[5] not in (tiny.bot_id, LATENT) and LATENT not in ids[11:]  # episode cap reached
         assert out['latent_episodes'] == 2 and min(out['trigger_entropies']) > 2.2
         assert out['text'].count(BOT) == out['text'].count(EOT) == 2 and BOT not in out['clean']
+        assert out['truncated'] == (ids[-1] not in tiny.eos)  # stopped by max_new_tokens, not by EOS
     tiny.entropy_threshold = 1e9
     try:
         assert all(o['latent_episodes'] == 0 for o in tiny.generate('x', n=2, max_new_tokens=10))
@@ -129,11 +130,26 @@ def test_library_retrieval_and_save(tmp_path):
     src = ('namespace Nat\ntheorem add_comm (n m : ℕ) : n + m = m + n := by omega\nend Nat\n'
            '@[simp] theorem mul_one (a : ℕ) : a * 1 = a := by simp\n')
     assert signatures(src) == ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n', 'theorem mul_one (a : ℕ) : a * 1 = a']
-    lib = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=signatures(src) + ['theorem Set.subset_refl (s : Set α) : s ⊆ s'])
-    assert lib.retrieve('(a b : Nat) : a + b = b + a', k=1) == ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n']
+    lib = LemmaLibrary(tmp_path / 'discovered.lean')
+    assert lib.retrieve('a = a') == []
     assert lib.save('Discovered.t', 'theorem Discovered.t (a : ℕ) : a = a := by rfl')
     assert not lib.save('Discovered.t', 'theorem Discovered.t (a : ℕ) : a = a := by simp')
+    assert lib.save('Discovered.c', 'theorem Discovered.c (a b : ℕ) : a + b = b + a := by omega')
+    assert lib.retrieve('(a b : ℕ) : b + a = a + b', k=1) == ['theorem Discovered.c (a b : ℕ) : a + b = b + a']
     assert 'theorem Discovered.t (a : ℕ) : a = a' in lib.retrieve('a = a')
+
+
+def test_case_memory_returns_proofs_of_similar_statements_never_the_query(tmp_path):
+    rows = ['theorem amgm (a b : ℝ) (ha : 0 < a) : a ^ 2 + b ^ 2 ≥ 2 * a * b := by\n  nlinarith [sq_nonneg (a - b)]',
+            'theorem odd_sq (n : ℕ) (h : n % 2 = 1) : n ^ 2 % 2 = 1 := by\n  simp [Nat.pow_mod, h]',
+            'theorem amgm_again (a b : ℝ) (ha : 0 < a) : a ^ 2 + b ^ 2 ≥ 2 * a * b := by\n  nlinarith',  # same statement
+            'theorem long (x : ℝ) : x ^ 2 + x ^ 2 ≥ 2 * x * x := by\n' + '  skip\n' * 400]  # over max_chars
+    path = tmp_path / 'traces.jsonl'
+    path.write_text(''.join(json.dumps({'prompt': 'p', 'completion': f'```lean4\n{r}\n```'}) + '\n' for r in rows))
+    cases = CaseMemory(path)
+    assert len(cases.decls) == 2  # duplicate statement kept once, overlong proof skipped
+    assert cases.retrieve('(x y : ℝ) (hx : 0 < x) : x ^ 2 + y ^ 2 ≥ 2 * x * y', k=1) == [rows[0]]
+    assert rows[1] not in cases.retrieve('(n : ℕ) (h : n % 2 = 1) : n ^ 2 % 2 = 1', k=2)  # the query itself
 
 
 def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
@@ -343,13 +359,13 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
         return [{'clean': tactics, 'latent_episodes': 0, 'latent_lengths': [], 'thoughts': torch.zeros(0, 64)}] * n
 
     def verify(decls, preamble=''):
-        assert preamble.startswith('open Nat\n')  # benchmark `open` lines precede every check
+        assert preamble.startswith('set_option maxHeartbeats 400000\nopen Nat\n')  # benchmark header
         return [LeanResult(True) if 'omega' in t or 'Discovered.' in t else
                 LeanResult(False, ['line 1: unknown identifier foo'], ['a b : ℕ\n⊢ b + a = a + b']) for _, t in decls]
 
     monkeypatch.setattr(tiny, 'generate', generate)
     monkeypatch.setattr(main, 'verify_many', verify)
-    library = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'])
+    library = LemmaLibrary(tmp_path / 'discovered.lean')
     log = []
     proof = main.prove('theorem add_comm_test (a b : ℕ) : a + b = b + a', tiny, library, rounds=4, log=log.append,
                        opens='open Nat')
@@ -360,7 +376,8 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
     assert proof == f'theorem Discovered.add_comm_test (a b : ℕ) : a + b = b + a := by\n  exact (Discovered.{child} a b).symm'
     assert f'Discovered.{child}' in library.source()
     traces = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
-    assert len(traces) == 2 and all(set(t) == {'prompt', 'completion'} for t in traces)
+    assert len(traces) == 2 and all(set(t) == {'prompt', 'completion', 'hindsight'} for t in traces)
+    assert not any(t['hindsight'] for t in traces)  # both proved by their own attempts
 
 
 def test_graph_search_returns_root_proved_by_its_own_subgoal(tiny, tmp_path, monkeypatch):
@@ -371,11 +388,125 @@ def test_graph_search_returns_root_proved_by_its_own_subgoal(tiny, tmp_path, mon
          'thoughts': torch.zeros(0, 64)}] * n)
     monkeypatch.setattr(main, 'verify_many', lambda decls, preamble='': [
         LeanResult('exact' not in t, [] if 'exact' not in t else ['line 2: type mismatch']) for _, t in decls])
-    library = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'])
+    library = LemmaLibrary(tmp_path / 'discovered.lean')
     proof = main.prove('theorem add_comm_test (a b : ℕ) : a + b = b + a', tiny, library, rounds=2, log=lambda *_: None)
     assert proof == 'theorem Discovered.add_comm_test (a b : ℕ) : a + b = b + a := by\n  omega'
     traces = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
     assert [t['completion'] for t in traces] == ['```lean4\ntheorem add_comm_test (a b : ℕ) : a + b = b + a := by\n  omega\n```']
+
+
+def test_failed_attempt_keeps_its_solved_subgoal_as_a_hindsight_trace(tiny, tmp_path, monkeypatch):
+    """The root attempt fails but its `have` compiles: the subgoal becomes a trace under the prompt a direct attempt
+    at it would get (with solved analogs, without itself as a lemma). Every prompt shows the analogs."""
+    monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    analog = 'theorem zero_add_r (x : ℕ) : x + 0 = x := by\n  omega'
+    memory = tmp_path / 'memory.jsonl'
+    memory.write_text(json.dumps({'completion': f'```lean4\n{analog}\n```'}) + '\n')
+    prompts = []
+
+    def generate(prompt, n=1, **_):
+        prompts.append(prompt)
+        return [{'clean': 'have h1 : a + 0 = a := by omega\nexact foo', 'latent_episodes': 0, 'latent_lengths': [],
+                 'thoughts': torch.zeros(0, 64)}] * n
+    monkeypatch.setattr(tiny, 'generate', generate)
+    monkeypatch.setattr(main, 'verify_many', lambda decls, preamble='': [
+        LeanResult('foo' not in t, [] if 'foo' not in t else ['line 2: unknown identifier foo']) for _, t in decls])
+    library = LemmaLibrary(tmp_path / 'discovered.lean')
+    assert main.prove('theorem hs (a b : ℕ) : a + b = b + a', tiny, library, rounds=1, log=lambda *_: None,
+                      cases=CaseMemory(memory)) is None
+    assert 'Verified proofs of similar theorems' in prompts[0] and analog in prompts[0]
+    [trace] = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
+    sub = trace['completion'].split('theorem ')[1].split()[0]
+    assert trace['hindsight'] and f'theorem {sub} (a b : ℕ) : a + 0 = a := by\n  sorry' in trace['prompt']
+    assert f'Discovered.{sub}' not in trace['prompt'] and analog in trace['prompt']
+    assert trace['completion'] == f'```lean4\ntheorem {sub} (a b : ℕ) : a + 0 = a := by\n  omega\n```'
+    assert f'Discovered.{sub}' in library.source()
+
+
+def test_chunked_latent_loss_and_checkpoint_mlps_match_exact_reference(tiny):
+    from peft import LoraConfig, get_peft_model
+    model = get_peft_model(tiny_model(tiny.tok), LoraConfig(
+        r=4, lora_alpha=8, lora_dropout=0.0, task_type='CAUSAL_LM',
+        target_modules=['q_proj', 'v_proj', 'gate_proj']))
+    prover = tiny_prover(tiny.tok, model, max_latent_episodes=2)
+    with torch.no_grad():
+        prover.bridge.gate.fill_(0.1)
+        prover.hyper.head_B[0].weight.normal_(std=0.05)
+    row = {'prompt': 'Prove: ', 'completion': 'theorem t (n : Nat) : n + 0 = n := by omega'}
+    embeds, comp = encode(prover, row, max_len=64)
+    assert comp.shape[1] >= 10
+    cuts = [3, 7]
+    torch.testing.assert_close(completion_entropy(prover, embeds, comp, chunk=4),
+                               completion_entropy(prover, embeds, comp, chunk=1024))
+
+    prover.train()
+    prover.hyper.reset()
+    prover.zero_grad(set_to_none=True)
+    cache, ref_total, n = DynamicCache(), 0.0, comp.shape[1]
+    with torch.set_grad_enabled(embeds.requires_grad):
+        _, pending = prover.step(embeds, cache)
+    for start, end in zip([0, *cuts, n], [*cuts, n]):
+        if start:
+            bot, eot = (torch.tensor([[t]]) for t in (prover.bot_id, prover.eot_id))
+            h, logits = prover.step(prover.embed(bot), cache)
+            h, logits = h[:, -1], logits[:, -1]
+            ent = prover.entropy(prover.mask(logits.detach()))
+            for k in range(1, prover.latent_steps + 1):
+                if k > 1 and (k - 1) % 2 == 0:
+                    h, logits = h.detach(), logits.detach()
+                prev_h, prev_ent = h, ent
+                prover.hyper.update(h)
+                h, logits = prover.step(prover.latent(h, logits)[:, None], cache)
+                h, logits = h[:, -1], logits[:, -1]
+                ent = prover.entropy(prover.mask(logits.detach()))
+                if prover.halted(k, prover.motion(h.detach(), prev_h.detach()).item(), abs(ent - prev_ent).item()):
+                    break
+            pending = prover.step(prover.embed(eot), cache)[1]
+        _, logits = prover.step(prover.embed(comp[:, start:end]), cache, all_logits=True)
+        pred = torch.cat([pending, logits[:, :-1]], 1)
+        loss = torch.nn.functional.cross_entropy(pred[0].float(), comp[0, start:end], reduction='sum') / n
+        (loss * 0.5).backward()
+        ref_total += loss.item()
+        for layer in cache.layers:
+            layer.keys, layer.values = layer.keys.detach(), layer.values.detach()
+        if prover.hyper.weights is not None:
+            prover.hyper.weights = [(A.detach(), B.detach()) for A, B in prover.hyper.weights]
+
+    lora_name = next(name for name, p in prover.named_parameters()
+                     if p.requires_grad and 'gate_proj' in name and 'lora_B' in name)
+    watched = {'bridge.gate': prover.bridge.gate, 'hyper.B0': prover.hyper.head_B[0].weight,
+               'special': prover.special, lora_name: dict(prover.named_parameters())[lora_name]}
+    ref_grads = {name: p.grad.detach().clone() for name, p in watched.items()}
+
+    orig_mlps = [layer.mlp for layer in prover.model.get_decoder().layers]
+    prover.hyper.reset()
+    prover.zero_grad(set_to_none=True)
+    with checkpoint_mlps(prover.model):
+        got_total = latent_loss(prover, embeds, comp, cuts, backward=True, scale=0.5, chunk=4)
+    assert [layer.mlp for layer in prover.model.get_decoder().layers] == orig_mlps
+    assert got_total == pytest.approx(ref_total, abs=1e-5)
+    for name, p in watched.items():
+        assert p.grad is not None and p.grad.abs().sum() > 0
+        torch.testing.assert_close(p.grad, ref_grads[name], atol=1e-4, rtol=1e-4)
+
+
+def test_train_grad_accum_and_peft_ablate_roundtrip(tiny, tmp_path):
+    from peft import PeftModel
+    prover = tiny_prover(tiny.tok, tiny_model(tiny.tok))
+    rows = [{'prompt': 'Prove: ', 'completion': f'theorem t{i} : 1 = 1 := by rfl'} for i in range(3)]
+    logs = []
+    train(prover, rows, tmp_path / 'ckpt', epochs=2, grad_accum=2, max_len=64, max_blocks=2,
+          trigger_quantile=0.0, log=logs.append)
+    assert len(logs) == 7 and prover.hyper.weights is None and not prover.training
+    assert prover.bridge.gate.abs().sum() > 0 and prover.hyper.head_B[0].weight.abs().sum() > 0
+    assert any('lora_' in n and p.abs().sum() > 0 for n, p in prover.named_parameters() if p.requires_grad)
+
+    fresh = tiny_prover(tiny.tok, tiny_model(tiny.tok))
+    fresh.model = PeftModel.from_pretrained(fresh.model, tmp_path / 'ckpt').eval()
+    fresh.load_latent_state(torch.load(tmp_path / 'ckpt' / 'latent.pt'))
+    loss, diffs, with_blocks = ablate(fresh, rows[:2], max_len=64, max_blocks=2)
+    assert with_blocks > 0 and len(diffs['latent + hypernetwork']) == 2
+    assert all(math.isfinite(v) for v in loss.values())
 
 
 @pytest.mark.skipif(not (LEAN_PROJECT / 'lake-manifest.json').exists(), reason='no Lean project')

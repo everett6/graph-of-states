@@ -1,6 +1,7 @@
 """Graph-of-states conjecture-and-proof search.
 
-Each round: pick the open goals with the best novelty/progress score (search.py) -> retrieve 10 lemmas
+Each round: pick the open goals with the best novelty/progress score (search.py) -> retrieve discovered
+lemmas and two solved analogs (library.CaseMemory, verified proofs of similar statements from earlier runs)
 -> sample candidate proofs (`have` subgoal plans) with hybrid latent decoding -> drop candidates whose
 subgoals fail a SymPy finite check, and attempts already tried -> verify the rest, and each subgoal as a
 standalone lemma, in one Lean run -> save every compiling lemma to discovered_lemmas.lean, add subgoals
@@ -28,10 +29,7 @@ PROMPT = """Complete the following Lean 4 code:
 ```lean4
 {statement}
 ```
-
-Lemmas that may help:
-{lemmas}
-{feedback}
+{context}{feedback}
 Plan the proof as `have` subgoals. To sanity-check a subgoal on small cases (n = 1..5) first, you may write \
 <sympy>print(...)</sympy> (Python with SymPy); its output comes back in <result> tags. Finish with the \
 complete Lean 4 proof in one ```lean4 block."""
@@ -82,14 +80,20 @@ def subgoals(tactics):
     return out
 
 
-def build_prompt(tok, statement, lemmas, feedback):
-    """The chat-formatted prompt with the lemmas and feedback."""
+def build_prompt(tok, statement, lemmas, feedback, analogs=()):
+    """The chat-formatted prompt: statement, solved analogs, lemmas, feedback."""
     def chat(text):
         if not tok.chat_template:
             return text
         return tok.apply_chat_template([{'role': 'user', 'content': text}], tokenize=False,
                                        add_generation_prompt=True, enable_thinking=False)
-    return chat(PROMPT.format(statement=statement, lemmas='\n'.join(lemmas) or '(none)', feedback=feedback))
+    context = ''
+    if analogs:
+        context += '\nVerified proofs of similar theorems; reuse their methods where they fit:\n' + ''.join(
+            f'```lean4\n{a}\n```\n' for a in analogs)
+    if lemmas:
+        context += '\nLemmas that may help:\n' + '\n'.join(lemmas) + '\n'
+    return chat(PROMPT.format(statement=statement, context=context, feedback=feedback))
 
 
 def failure_note(binders, typ, tactics, result):
@@ -97,25 +101,38 @@ def failure_note(binders, typ, tactics, result):
     return f'\nA previous attempt:\n```lean4\n{decl("goal", binders, typ, tactics)}\n```\nfailed with Lean errors:\n{errors}\n'
 
 
-def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024, log=print, opens=''):
+def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024, log=print, opens='', cases=None):
     """Graph-of-states search (search.ProofGraph). Each round expands up to `beam` open goals with n // beam
     candidates each, verifies every new attempt and `have` subgoal in one Lean run, then grows the graph
     from subgoals and stuck goal states. `opens` (e.g. 'open Real Nat') goes before the statement in the prompt
-    and in every Lean check, as benchmark statements expect. Returns the verified root declaration text, or None."""
+    and in every Lean check, as benchmark statements expect. `cases` (library.CaseMemory): solved analogs for
+    each prompt. Returns the verified root declaration text, or None."""
     name, binders, typ = parse_statement(statement)
     verdict, cex = finite_check(binders, typ)
     if verdict is False:
         log(f'statement is false at {cex}; not attempting a proof')
         return None
     graph = ProofGraph(name, binders, typ)
-    head = opens + '\n\n' if opens else ''
+    # the miniF2F / DeepSeek-Prover header's limit; Lean's default (200000) times out heavier nlinarith calls
+    head = 'set_option maxHeartbeats 400000\n' + (opens + '\n\n' if opens else '\n')
 
-    def mark_proved(node, tactics, prompts=None):
+    def attempt_prompt(node):
+        helpers = [f'theorem Discovered.{c.name} {c.binders} : {c.typ}' for c in node.children if c.proved]
+        query = f'{node.binders} : {node.typ}'
+        return build_prompt(prover.tok, head + decl(node.name, node.binders, node.typ, 'sorry'),
+                            helpers + library.retrieve(query), node.feedback, cases.retrieve(query) if cases else ())
+
+    def mark_proved(node, tactics, prompt=None):
+        # Proved by its own attempt: a (prompt, completion) training pair. Proved inside another goal's attempt:
+        # hindsight relabelling (Andrychowicz et al. 2017) keeps it under the prompt a direct attempt would get,
+        # built before the lemma is saved so the prompt cannot list it, so failed problems still teach their
+        # solved subgoals.
+        row = {'prompt': prompt or attempt_prompt(node), 'hindsight': prompt is None,
+               'completion': f'```lean4\n{decl(node.name, node.binders, node.typ, tactics)}\n```'}
         node.proved, node.lemma = True, decl(f'Discovered.{node.name}', node.binders, node.typ, tactics)
         library.save(f'Discovered.{node.name}', node.lemma)
-        if prompts:  # proved by its own attempt: a clean (prompt, completion) training pair
-            with TRACES.open('a') as f:
-                f.write(json.dumps({**prompts, 'completion': f'```lean4\n{decl(node.name, node.binders, node.typ, tactics)}\n```'}) + '\n')
+        with TRACES.open('a') as f:
+            f.write(json.dumps(row) + '\n')
 
     for rnd in range(1, rounds + 1):
         nodes = graph.select(beam)
@@ -124,10 +141,7 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
         decls, attempts, notes, outs_all = [], [], {}, []
         for node in nodes:
             node.visits += 1
-            helpers = [f'theorem Discovered.{c.name} {c.binders} : {c.typ}' for c in node.children if c.proved]
-            prompt = build_prompt(prover.tok, head + decl(node.name, node.binders, node.typ, 'sorry'),
-                                  helpers + library.retrieve(f'{node.binders} : {node.typ}'), node.feedback)
-            prompts = {'prompt': prompt}
+            prompt = attempt_prompt(node)
             outs = prover.generate(prompt, n=max(1, n // len(nodes)), max_new_tokens=max_new_tokens, tool=run_sympy,
                                    avoid=torch.cat(node.thoughts)[-256:] if node.thoughts else None)
             node.thoughts += [o['thoughts'] for o in outs if len(o['thoughts'])]
@@ -144,26 +158,27 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
                 label = f'cand{len(attempts)}'
                 subs = [(graph.add(graph.child_name(node.binders, p), node.binders, p, parent=node), proof)
                         for p, proof, _ in checked]
-                attempts.append((node, label, tactics, subs, prompts))
+                attempts.append((node, label, tactics, subs, prompt))
                 decls.append((label, decl(label, node.binders, node.typ, tactics)))
                 decls += [(f'{label}_{j}', decl(f'{label}_{j}', node.binders, sub.typ, proof))
                           for j, (sub, proof) in enumerate(subs) if not sub.proved]
         results = dict(zip([d for d, _ in decls], verify_many(decls, preamble=head + library.source()))) if decls else {}
         log(f'round {rnd}: expanded {[(nd.name, nd.depth) for nd in nodes]}, latent episodes '
             f'{[o["latent_episodes"] for o in outs_all]}, latent lengths {[o["latent_lengths"] for o in outs_all]}, '
+            f'truncated {sum(o.get("truncated", False) for o in outs_all)}/{len(outs_all)}, '
             f'Lean ok {[lb for _, lb, *_ in attempts if results[lb].ok]}')
-        for node, label, tactics, subs, prompts in attempts:  # subgoals first: lemmas even if the proof failed
+        for node, label, tactics, subs, prompt in attempts:  # subgoals first: lemmas even if the proof failed
             for j, (sub, proof) in enumerate(subs):
                 res = results.get(f'{label}_{j}')
                 if res and res.ok and not sub.proved:  # `have h_main : <the goal>` proves the attempt's own node
-                    mark_proved(sub, proof, prompts if sub is node else None)
+                    mark_proved(sub, proof, prompt if sub is node else None)
                 elif res and not sub.proved:
                     sub.feedback = failure_note(sub.binders, sub.typ, proof, res)
         failed = {}
-        for node, label, tactics, subs, prompts in attempts:
+        for node, label, tactics, subs, prompt in attempts:
             res = results[label]
             if res.ok and not node.proved:
-                mark_proved(node, tactics, prompts)
+                mark_proved(node, tactics, prompt)
             elif not res.ok:
                 opening = tactics.splitlines()[0][:100] if tactics else ''
                 if opening and opening not in node.approaches:

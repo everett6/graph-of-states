@@ -26,7 +26,7 @@ from pathlib import Path
 
 import main
 from latent_model import HybridLatentProver
-from library import LemmaLibrary, mathlib_signatures
+from library import LemmaLibrary
 from main import parse_statement
 from search import state_key
 from verifier import verify_many
@@ -191,7 +191,7 @@ def run():
     seen = {state_key(*parse_statement(p)[1:]) for p in pool}
     prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter,
                                                 entropy_threshold=args.entropy_threshold)
-    library, moves, counts = LemmaLibrary(out.with_name(out.stem + '-lemmas.lean'), mathlib_signatures()), Moves(rng), {}
+    library, moves, counts = LemmaLibrary(out.with_name(out.stem + '-lemmas.lean')), Moves(rng), {}
     for rnd in range(args.rounds):
         for r in conjecture_round(prover, pool, seen, library, moves, rng, args.n, opens, args.proof_rounds):
             counts[r['verdict']] = counts.get(r['verdict'], 0) + 1

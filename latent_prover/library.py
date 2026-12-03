@@ -1,15 +1,17 @@
-"""Lemma library: Mathlib theorem signatures + discovered_lemmas.lean, retrieved with BM25."""
+"""Lemma library (discovered_lemmas.lean) and case memory (verified proofs from earlier runs), both BM25.
+
+No Mathlib signature index: on our verified proofs it recalled 6 of the 232 Mathlib names they use (top 10),
+because hypothesis names like h₀ h₁ match unrelated lemmas. Two solved analogs from 84 Lean Workbook proofs
+contained 24% of the names a miniF2F proof uses (random proofs: 12%)."""
 from pathlib import Path
+import json
 import re
 
 import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer
 
-from verifier import LEAN_PROJECT
-
 HERE = Path(__file__).resolve().parent
 DISCOVERED = HERE / 'discovered_lemmas.lean'
-INDEX = HERE / 'mathlib_signatures.txt'
 # namespace/section/end bookkeeping, or a public theorem/lemma header up to its `:=`.
 # shortcut: pattern-matching declarations (`| 0 => ...`, no `:=`) yield a truncated signature; fine for retrieval.
 DECL = re.compile(r'^(?:(?:@\[expose\]\s+)?(?:(?:public|noncomputable|meta)\s+)*(namespace|section|mutual|end)\b[ \t]*(\S*)'
@@ -35,14 +37,6 @@ def signatures(text):
     return out
 
 
-def mathlib_signatures(index=INDEX, root=LEAN_PROJECT / '.lake' / 'packages' / 'mathlib' / 'Mathlib'):
-    """Parse every Mathlib file once and cache the signatures, one per line."""
-    if not index.exists():
-        sigs = [s for f in sorted(Path(root).rglob('*.lean')) for s in signatures(f.read_text(errors='ignore'))]
-        index.write_text('\n'.join(sigs) + '\n')
-    return index.read_text().splitlines()
-
-
 class BM25:
     def __init__(self, docs, k1=1.5, b=0.75):
         # Lean-aware tokens: identifier pieces split on . and _, numbers, and single math symbols.
@@ -63,12 +57,33 @@ class BM25:
         return [int(i) for i in best if scores[i] > 0]
 
 
+class CaseMemory:
+    """Worked examples for analogical transfer: people solve a new problem by recalling a solved one of the
+    same form and reusing its method (Gick & Holyoak 1980). Holds verified proofs from traces JSONL rows
+    ({"completion": "```lean4\\ntheorem ... := by ...```"}) and returns those whose statements are closest."""
+
+    def __init__(self, path, max_chars=1500):
+        self.decls = {}  # 'binders : type' (whitespace-normalised) -> verified declaration
+        for line in Path(path).read_text().splitlines():
+            m = re.search(r'```lean4\n(.*?)```', json.loads(line)['completion'], re.S) if line.strip() else None
+            key = m and re.match(r'(?:theorem|lemma)\s+\S+\s+(.*?):=\s*by\b', m.group(1), re.S)
+            # shortcut: proofs over max_chars are skipped to bound the prompt; truncate them if long proofs matter
+            if key and len(m.group(1)) <= max_chars:
+                self.decls.setdefault(' '.join(key.group(1).split()), m.group(1).strip())
+        self.keys = list(self.decls)
+        self.bm25 = BM25(self.keys) if self.keys else None
+
+    def retrieve(self, query, k=2):
+        """Up to k proofs of the stored statements most like `query` ('binders : type'), never of query itself."""
+        query = ' '.join(query.split())
+        hits = self.bm25.top(query, k + 1) if self.bm25 else []
+        return [self.decls[self.keys[i]] for i in hits if self.keys[i] != query][:k]
+
+
 class LemmaLibrary:
-    def __init__(self, path=DISCOVERED, mathlib=None):
-        """`mathlib`: list of signatures (default: the parsed Mathlib index)."""
+    def __init__(self, path=DISCOVERED):
         self.path = Path(path)
         self.path.touch()
-        self.mathlib = mathlib_signatures() if mathlib is None else mathlib
         self._docs, self._bm25 = None, None
 
     def source(self):
@@ -76,8 +91,8 @@ class LemmaLibrary:
         return self.path.read_text()
 
     def retrieve(self, query, k=10):
-        if self._bm25 is None:  # rebuilt only after save(); Mathlib alone takes a few seconds
-            self._docs = signatures(self.source()) + self.mathlib
+        if self._bm25 is None:  # rebuilt only after save()
+            self._docs = signatures(self.source())
             self._bm25 = BM25(self._docs) if self._docs else None
         return [self._docs[i] for i in self._bm25.top(query, k)] if self._bm25 else []
 

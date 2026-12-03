@@ -348,6 +348,6 @@ class HybridLatentProver(nn.Module):
             kept = [t for t in out[r] if t != LATENT and t not in self.eos]
             results.append({'text': self.tok.decode(kept), 'clean': self.tok.decode(kept, skip_special_tokens=True),
                             'ids': out[r], 'latent_episodes': episodes[r], 'latent_lengths': lengths[r],
-                            'trigger_entropies': trigger_ent[r],
+                            'trigger_entropies': trigger_ent[r], 'truncated': not done[r],  # hit max_new_tokens
                             'thoughts': torch.stack(thoughts[r]).float().cpu() if thoughts[r] else torch.zeros(0, h.shape[-1])})
         return results
