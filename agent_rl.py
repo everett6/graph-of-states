@@ -6,6 +6,9 @@ turn rendered by the model's own chat template. Tool-result tokens get env_mask 
 from the policy loss; the model is trained only on tokens it generated. The reward sees the final
 assistant segment (`agent_final`), so text printed by a tool cannot be graded as the answer.
 """
+import importlib
+import math
+
 from agent_loop import RUN, tool_call, tool_message
 
 SENTINEL_ANSWER = 'GOS_SENTINEL_ANSWER'
@@ -68,7 +71,7 @@ def text_stop(tokenizer, start, text='</run>', window=16):
 
 
 def agent_rollout(prompts, trainer):
-    """TRL rollout_func: like train_unified.sequential_rollout, plus sandboxed <run> tool calls."""
+    """TRL rollout_func: like sequential_rollout, plus sandboxed <run> tool calls."""
     import torch
     from gos_tools import execute_python
     config = trainer.gos_config
@@ -121,3 +124,46 @@ def agent_rollout(prompts, trainer):
         tool_calls.append(calls)
     return {'prompt_ids': prompt_ids, 'completion_ids': completion_ids, 'logprobs': logprobs,
             'env_mask': env_mask, 'agent_final': finals, 'agent_tool_calls': tool_calls}
+
+
+def load_reward(path):
+    """'module:function' -> TRL reward function that checks the verifier returns one score in [0, 1] each."""
+    module, name = path.split(':', 1)
+    verifier = getattr(importlib.import_module(module), name)
+
+    def verified_reward(completions, **kwargs):
+        outcomes = verifier(completions=completions, **kwargs)
+        if len(outcomes) != len(completions) or any(not isinstance(value, (int, float)) or
+                not math.isfinite(value) or not 0 <= value <= 1 for value in outcomes):
+            raise ValueError('Verifier must return one finite success score in [0, 1] per completion')
+        return [float(value) for value in outcomes]
+    return verified_reward
+
+
+def sequential_rollout(prompts, trainer):
+    """TRL rollout_func without tools: one sampled completion per (repeated) prompt; native cache is opt-in."""
+    import torch
+    config = trainer.gos_config
+    model = trainer.accelerator.unwrap_model(trainer.model)
+    tokenizer = trainer.processing_class
+    prompt_ids, completion_ids, logprobs = [], [], []
+    for prompt in prompts:
+        if not isinstance(prompt, str):
+            raise ValueError('GRPO expects pre-rendered text prompts')
+        ids = tokenizer.encode(prompt, add_special_tokens=False)
+        if len(ids) > config.max_prompt_tokens:
+            raise ValueError('GRPO prompt exceeds budget')
+        inputs = torch.tensor([ids], device=trainer.accelerator.device)
+        mask = torch.ones_like(inputs)
+        with trainer.accelerator.autocast():
+            generated = model.generate(input_ids=inputs, attention_mask=mask, use_cache=config.grpo_use_cache,
+                                       max_new_tokens=config.max_completion_tokens, do_sample=True,
+                                       temperature=trainer.temperature, top_k=0, top_p=1.0,
+                                       pad_token_id=tokenizer.pad_token_id, logits_to_keep=1)
+            completion = generated[:, inputs.shape[1]:]
+            chosen, _, _ = trainer._get_per_token_logps_and_entropies(
+                model, generated, torch.ones_like(generated), completion.shape[1])
+        prompt_ids.append(ids)
+        completion_ids.append(completion[0].tolist())
+        logprobs.append(chosen[0].tolist())
+    return {'prompt_ids': prompt_ids, 'completion_ids': completion_ids, 'logprobs': logprobs}

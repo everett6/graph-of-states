@@ -3,7 +3,7 @@ import math
 import pytest
 
 from agent_rl import agent_turns, env_template
-from test_unified import tiny_base, tokenizer
+from tiny_models import tokenizer
 
 
 def test_env_template_uses_the_chat_template():
@@ -47,13 +47,14 @@ def test_trl_accepts_agent_rollouts_with_env_mask(tmp_path, monkeypatch, patched
     import agent_rl
     from datasets import IterableDataset
     from trl import GRPOConfig
-    from gos_gemma import attach_gos
-    from train_unified import GoSGRPOTrainer, UnifiedConfig
+    from types import SimpleNamespace
+    from gos_recurrent import recurrence_parameters
+    from rl_recurrent import RecurrentGRPOTrainer
+    from test_rl_recurrent import recurrent_model
     tok = tokenizer(); tok.padding_side = 'left'
-    model = attach_gos(tiny_base(), width=16, nodes=3, rounds=2)
-    config = UnifiedConfig(graph_width=16, graph_nodes=3, graph_rounds=2, logits_chunk_size=2,
-        max_seq_length=64, max_prompt_tokens=48, max_completion_tokens=6, overlap=4,
-        gradient_accumulation_steps=2, grpo_generations=2, agent_max_tools=1)
+    model = recurrent_model()
+    config = SimpleNamespace(max_prompt_tokens=48, max_completion_tokens=6, agent_max_tools=1, grpo_use_cache=False,
+                             logits_chunk=2)
     if patched:
         monkeypatch.setattr(agent_rl, 'agent_turns', lambda *a, **k: ([9, 7, 7, 9], [1, 0, 0, 1], 'ok', 1))
     seen = []
@@ -65,12 +66,12 @@ def test_trl_accepts_agent_rollouts_with_env_mask(tmp_path, monkeypatch, patched
     args = GRPOConfig(output_dir=str(tmp_path), max_steps=1, per_device_train_batch_size=1,
         gradient_accumulation_steps=2, generation_batch_size=2, num_generations=2, max_completion_length=6,
         beta=0.0, report_to='none', use_cpu=True, bf16=False, use_vllm=False, save_strategy='no', use_cache=False)
-    trainer = GoSGRPOTrainer(model=model, args=args, train_dataset=data, processing_class=tok,
+    trainer = RecurrentGRPOTrainer(model=model, args=args, train_dataset=data, processing_class=tok,
         reward_funcs=reward, rollout_func=agent_rl.agent_rollout, gos_config=config)
     trainer.train()
     assert trainer.state.global_step == 1 and seen
     assert all(item == ['ok', 'ok'] for item in seen) if patched else all(len(item) == 2 for item in seen)
-    assert math.isfinite(model.get_output_embeddings().lora_B['default'].weight.abs().sum().item())
+    assert all(math.isfinite(p.abs().sum().item()) for p in recurrence_parameters(model))
 
 
 def test_grpo_reward_grades_agent_final():

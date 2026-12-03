@@ -1,12 +1,12 @@
 """Offline, versioned controlled training/evaluation. Each variant is a fresh process."""
-import argparse, contextlib, hashlib, importlib.metadata, json, random, subprocess, sys, time
+import argparse, hashlib, importlib.metadata, json, random, subprocess, sys, time
 from pathlib import Path
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG",":4096:8")
 import torch
 from torch.utils.checkpoint import checkpoint
-from experiment_support import configure,seed_all,trainable_count,save_checkpoint,load_checkpoint,export_gos_gguf
-from gos_gemma import inner_lm,selected_logps
+from experiment_support import configure,seed_all,trainable_count,save_checkpoint,load_checkpoint
+from gos_gemma import inner_lm
 from local_gemma import load_local_gemma
 from split_audit import grouped_split
 from verified_rewards import verify, verify_many
@@ -99,13 +99,6 @@ def make_dataset(config,tokenizer):
     return payload,audit
 
 
-def deep_supervision(model):
-    from gos_gemma import GoSReasoningLayer
-    layer=inner_lm(model).get_output_embeddings()
-    return isinstance(layer,GoSReasoningLayer) and torch.is_grad_enabled() and \
-        layer.lora_A[layer.active_adapters[0]]._body.enhancements.get('deep_supervision',False)
-
-
 def loss_for(model,row,variant,chunk=8):
     device=next(model.parameters()).device
     ids=torch.tensor([row['input_ids']],device=device);mask=torch.ones_like(ids)
@@ -118,21 +111,14 @@ def loss_for(model,row,variant,chunk=8):
         lm.base_model.eval()
         with torch.no_grad(): hidden=lm.base_model(input_ids=ids,attention_mask=mask,use_cache=False,return_dict=True).last_hidden_state
     hidden=hidden[0,:-1][valid];targets=targets[valid]
-    if variant=='gos' and deep_supervision(model):
-        from gos_gemma import deep_supervised_logps
-        per_pass=deep_supervised_logps(model,hidden,targets,chunk)
-        # Mean over passes of each pass's NLL; the final pass is the adapter's real output.
-        return -per_pass.mean(),int(valid.sum()),len(row['input_ids'])
-    if variant=='gos': logps,_=selected_logps(model,hidden,targets,chunk)
-    else:
-        head=lm.get_output_embeddings();cap=getattr(lm.config,'final_logit_softcapping',None)
-        scale=getattr(lm.config,'logit_scale',None) or getattr(lm.config,'output_multiplier',None) or 1.0
-        def project(x,y):
-            logits=head(x)*scale
-            if cap: logits=cap*torch.tanh(logits/cap)
-            return torch.log_softmax(logits.float(),-1).gather(-1,y[:,None]).squeeze(-1)
-        logps=torch.cat([checkpoint(project,hidden[i:i+chunk],targets[i:i+chunk],use_reentrant=False)
-            if torch.is_grad_enabled() else project(hidden[i:i+chunk],targets[i:i+chunk]) for i in range(0,len(targets),chunk)])
+    head=lm.get_output_embeddings();cap=getattr(lm.config,'final_logit_softcapping',None)
+    scale=getattr(lm.config,'logit_scale',None) or getattr(lm.config,'output_multiplier',None) or 1.0
+    def project(x,y):
+        logits=head(x)*scale
+        if cap: logits=cap*torch.tanh(logits/cap)
+        return torch.log_softmax(logits.float(),-1).gather(-1,y[:,None]).squeeze(-1)
+    logps=torch.cat([checkpoint(project,hidden[i:i+chunk],targets[i:i+chunk],use_reentrant=False)
+        if torch.is_grad_enabled() else project(hidden[i:i+chunk],targets[i:i+chunk]) for i in range(0,len(targets),chunk)])
     return -logps.mean(),int(valid.sum()),len(row['input_ids'])
 
 
@@ -150,37 +136,6 @@ def generate_measured(model,tokenizer,row,budget,cache):
         'truncated':len(completion)==budget and int(completion[-1]) not in stop_ids(model,tokenizer),
         'peak_vram_bytes':torch.cuda.max_memory_allocated(),'peak_reserved_bytes':torch.cuda.max_memory_reserved(),
         'verdict':verdict.as_dict(),'kind':row['task_spec']['kind'],'prompt_sha256':digest(row['prompt'])}
-
-
-def profile_rollout(model,tokenizer,rows,config):
-    """Exercise the actual TRL sequential rollout hook, including its scorer."""
-    from types import SimpleNamespace
-    from train_unified import sequential_rollout
-    from rollout_cache import FrozenFeatureCache
-    from gos_gemma import frozen_features
-    profiles=[]
-    for cached in (False,True):
-        for feature_cached in (False,True):
-            cache=FrozenFeatureCache(4)
-            class Trainer:
-                def _get_per_token_logps_and_entropies(self,model,ids,mask,completion_length):
-                    features=cache.get(model,ids,mask,4096) if feature_cached else frozen_features(model,ids,mask)
-                    features=features[:,-completion_length-1:-1].reshape(-1,features.shape[-1])
-                    targets=ids[:,-completion_length:].reshape(-1)
-                    logps,_=selected_logps(model,features,targets,config['logit_chunk'],temperature=1.0)
-                    return logps.reshape(ids.shape[0],-1),None,None
-            trainer=Trainer();trainer.model=model;trainer.processing_class=tokenizer;trainer.temperature=1.0
-            trainer.gos_config=SimpleNamespace(grpo_use_cache=cached,max_prompt_tokens=config['sequence_length'],
-                max_completion_tokens=config['profile_new_tokens'])
-            trainer.accelerator=SimpleNamespace(unwrap_model=lambda x:x,device=model.device,autocast=contextlib.nullcontext)
-            seed_all(config['seed']);sync();torch.cuda.reset_peak_memory_stats();start=time.perf_counter()
-            with torch.no_grad(): result=sequential_rollout([rows[0]['rendered']]*(2*config.get('profile_repeats',1)),trainer)
-            sync();seconds=time.perf_counter()-start
-            profiles.append({'native_cache':cached,'frozen_feature_cache':feature_cached,'seconds':seconds,
-                'tokens':sum(map(len,result['completion_ids'])),'peak_vram_bytes':torch.cuda.max_memory_allocated(),
-                'feature_hits':cache.hits,'feature_misses':cache.misses,'result_sha256':digest(result),
-                'tokens_per_second':sum(map(len,result['completion_ids']))/seconds})
-    return profiles
 
 
 def heldout_evaluation(model,tokenizer,config,train,output):
@@ -229,11 +184,7 @@ def evaluate_split(model,tokenizer,config,variant,validation,evaluation,train,ou
 def worker(config,variant,depth,output,resume=False):
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     seed_all(config['seed']);model,tokenizer=load_local_gemma(config['base_path'])
-    enhancements={'scratchpad':True,'latent_slots':2,'thermal':True,'dual_friction':True,
-        'edge_routing':True,'auxiliary_critics':True,'min_rounds':min(2,depth)}|config.get('enhancements',{})
-    from train_unified import validate_enhancements
-    validate_enhancements(enhancements,depth)
-    model=configure(model,variant,config['width'],depth,enhancements,config.get('lora_rank',2),config.get('lora_targets','qv'),config.get('recurrent'))
+    model=configure(model,variant,config.get('lora_rank',2),config.get('lora_targets','qv'),config.get('recurrent'))
     rows,audit=make_dataset(config,tokenizer);write(output/'split_audit.json',audit)
     write(output/'dataset_manifest.json',rows)
     train=[r for r in rows if r['split']=='train' and any(x!=-100 for x in r['labels'][1:])]
@@ -256,8 +207,7 @@ def worker(config,variant,depth,output,resume=False):
             if pool: train.append(pool.pop())
     metadata={'config_sha256':digest(config),'data_sha256':audit['sha256'],'variant':variant,'depth':depth}
     params=[p for p in model.parameters() if p.requires_grad]
-    lr=config.get('lora_learning_rate',config['learning_rate']) if variant in ('lora','recurrent') else config['learning_rate']
-    optimizer=torch.optim.AdamW(params,lr=lr) if params else None
+    optimizer=torch.optim.AdamW(params,lr=config.get('lora_learning_rate',config['learning_rate'])) if params else None
     start_step=load_checkpoint(output/'checkpoint.pt',model,optimizer,metadata) if resume else 0
     if not resume and (output/'checkpoint.pt').exists(): raise FileExistsError('Use --resume or a fresh output directory')
     before={n:p.detach().cpu().clone() for n,p in model.named_parameters() if p.requires_grad}
@@ -303,7 +253,7 @@ def worker(config,variant,depth,output,resume=False):
             'by_kind':{k:{'correct':sum(x['verdict']['correct'] for x in items if x['kind']==k),
                 'total':sum(x['kind']==k for x in items)} for k in ('math','coding','structured')}}
     agreement=sum(a['text']==b['text'] for a,b in zip(results['False'],results['True']))/len(evaluation)
-    report={'format_version':1,'metadata':metadata,'config':config,'enhancements':enhancements,
+    report={'format_version':1,'metadata':metadata,'config':config,
         'trainable_parameters':trainable_count(model),'training':{'steps_completed':start_step+len(history),
         'steps_this_run':len(history),'changed_parameter_tensors':sum(not torch.equal(before[n],p.detach().cpu()) for n,p in model.named_parameters() if p.requires_grad),
         'parameter_update_l2':sum(float((p.detach().cpu()-before[n]).double().square().sum()) for n,p in model.named_parameters() if p.requires_grad)**0.5,'seconds':seconds,'tokens_per_second':tokens/seconds,
@@ -320,29 +270,7 @@ def worker(config,variant,depth,output,resume=False):
         report['by_passes']={p:{k:v for k,v in item.items() if k!='test_outputs'} for p,item in by_passes.items()}
     if model_eval.get('heldout') is not None:
         report['heldout']=model_eval['heldout']
-    if variant=='gos':
-        if config.get('measure_eviction_quality',False):
-            from cache_quality import cache_quality
-            ids=torch.tensor([evaluation[0]['input_ids'][:config.get('cache_quality_tokens',24)]],device=model.device)
-            report['inference_cache_quality']=[cache_quality(model,ids,heavy,recent,quant) for heavy,recent,quant in [(0,4096,'none'),(4,4,'none'),(0,8,'none'),(4,4,'int4')]]
-        report['grpo_rollout_profile']=profile_rollout(model,tokenizer,evaluation,config)
-        export_gos_gguf(model,output/'gos-adapter.gguf',{'width':config['width'],'rounds':depth,
-            'enhancements':enhancements,'base_path':config['base_path'],'experiment':metadata})
-        from gos_gemma import save_gos_adapter
-        save_gos_adapter(model,output/'adapter',{'graph_nodes':4,'graph_rounds':depth,'graph_enhancements':enhancements})
-        # Verify the exported trained head against the same immutable frozen features.
-        from experiment_support import load_gos_gguf
-        from gos_gemma import frozen_features
-        probe=torch.tensor([evaluation[0]['input_ids'][:8]],device=model.device)
-        with torch.no_grad():
-            hidden=frozen_features(model,probe,torch.ones_like(probe))[:,-1]
-            expected=inner_lm(model).get_output_embeddings()(hidden).float()
-            base=model.unload();restored,_=load_gos_gguf(base,output/'gos-adapter.gguf')
-            actual=inner_lm(restored).get_output_embeddings()(hidden).float()
-            error=float((actual-expected).abs().max())
-        if error!=0: raise RuntimeError('GGUF head roundtrip changed logits')
-        report['gguf_head_roundtrip_max_logit_error']=error
-    elif variant in ('lora','recurrent'): model.save_pretrained(output/'adapter',save_embedding_layers=False)
+    if variant in ('lora','recurrent'): model.save_pretrained(output/'adapter',save_embedding_layers=False)
     if variant=='recurrent':
         from gos_recurrent import save_recurrence
         save_recurrence(model,output/'adapter')
@@ -352,17 +280,18 @@ def worker(config,variant,depth,output,resume=False):
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--config',required=True);parser.add_argument('--output',required=True)
-    parser.add_argument('--worker',choices=['frozen','lora','mlp','gos','recurrent']);parser.add_argument('--depth',type=int,default=2)
+    parser.add_argument('--worker',choices=['frozen','lora','recurrent']);parser.add_argument('--depth',type=int,default=2)
     parser.add_argument('--resume',action='store_true');args=parser.parse_args();config=json.loads(Path(args.config).read_text())
-    required=['format_version','base_path','seed','steps','sequence_length','width','learning_rate','eval_per_kind','max_new_tokens','logit_chunk','profile_new_tokens']
+    required=['format_version','base_path','seed','steps','sequence_length','learning_rate','eval_per_kind','max_new_tokens','logit_chunk']
     if any(k not in config for k in required) or config['format_version']!=1: raise ValueError('Invalid versioned configuration')
-    if not 8<=config['sequence_length']<=4096 or config['steps']<1 or config['width']<1 or args.depth<1 or config['logit_chunk']<1 or config['learning_rate']<=0 or config['eval_per_kind']<1 or config['max_new_tokens']<1 or config['profile_new_tokens']<1 or any(d<1 for d in config.get('depths',[])): raise ValueError('Invalid training budget')
+    if any('worker' not in extra for extra in config.get('extra_variants',[])): raise ValueError('Every extra_variants entry needs a worker')
+    if not 8<=config['sequence_length']<=4096 or config['steps']<1 or args.depth<1 or config['logit_chunk']<1 or config['learning_rate']<=0 or config['eval_per_kind']<1 or config['max_new_tokens']<1 or any(d<1 for d in config.get('depths',[])): raise ValueError('Invalid training budget')
     output=Path(args.output)
     if args.worker: worker(config,args.worker,args.depth,output,args.resume);return
     output.mkdir(parents=True,exist_ok=True);write(output/'configuration.json',config)
-    base=config.get('base_variants',['frozen','lora','mlp','gos'])  # which standard arms run before extra_variants
-    if not set(base)<={'frozen','lora','mlp','gos'}: raise ValueError('Unknown base variant')
-    variants=[(v,config['depths'][0]) for v in base if v!='gos']+([('gos',d) for d in config['depths']] if 'gos' in base else [])
+    base=config.get('base_variants',['frozen','lora'])  # which standard arms run before extra_variants
+    if not set(base)<={'frozen','lora'}: raise ValueError('Unknown base variant')
+    variants=[(v,config['depths'][0]) for v in base]
     reports=[]
     for variant,depth in variants:
         directory=output/f'{variant}-d{depth}'
@@ -372,25 +301,13 @@ def main():
             with (output/f'{variant}-d{depth}.log').open('w') as log:
                 subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True)
         reports.append(json.loads((directory/'report.json').read_text()))
-    for ablation in config.get('ablations',[]):
-        switches={'recurrent_memory':{'latent_slots':0},'holographic_scratchpad':{'scratchpad':False},
-            'edge_routing':{'edge_routing':False},'thermal_recursion':{'thermal':False},'auxiliary_critics':{'auxiliary_critics':False}}
-        if ablation not in switches: raise ValueError('Unknown ablation')
-        changed=dict(config);changed['enhancements']=config.get('enhancements',{})|switches[ablation];changed['ablations']=[]
-        filename=output/f'config-without-{ablation}.json';write(filename,changed)
-        directory=output/f'gos-without-{ablation}'
-        with (output/f'gos-without-{ablation}.log').open('w') as log:
-            subprocess.run([sys.executable,__file__,'--config',str(filename),'--output',str(directory),
-                '--worker','gos','--depth',str(config['depths'][-1])],stdout=log,stderr=subprocess.STDOUT,check=True)
-        reports.append(json.loads((directory/'report.json').read_text()))
     for extra in config.get('extra_variants',[]):
-        # {'name', 'worker', 'depth'?, 'enhancements'?, 'overrides'?}: extra arms with their own configs.
-        changed=dict(config)|extra.get('overrides',{});changed['ablations']=[];changed['extra_variants']=[]
-        changed['enhancements']=config.get('enhancements',{})|extra.get('enhancements',{})
+        # {'name', 'worker', 'depth'?, 'overrides'?}: extra arms with their own configs.
+        changed=dict(config)|extra.get('overrides',{});changed['extra_variants']=[]
         filename=output/f"config-{extra['name']}.json";write(filename,changed)
         directory=output/extra['name']
         command=[sys.executable,__file__,'--config',str(filename),'--output',str(directory),
-            '--worker',extra.get('worker','gos'),'--depth',str(extra.get('depth',config['depths'][-1]))]
+            '--worker',extra['worker'],'--depth',str(extra.get('depth',config['depths'][-1]))]
         if args.resume and (directory/'checkpoint.pt').exists(): command.append('--resume')
         if not (directory/'report.json').exists():
             with (output/f"{extra['name']}.log").open('w') as log:

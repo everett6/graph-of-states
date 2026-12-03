@@ -127,8 +127,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--eval', default='data/eval/heldout-v1.jsonl')
     parser.add_argument('--base-path', required=True, help='Local Gemma snapshot directory')
-    parser.add_argument('--adapter', help='Optional adapter directory (GoS save_gos_adapter or PEFT LoRA)')
-    parser.add_argument('--adapter-kind', choices=['gos', 'lora', 'recurrent'], default='gos')
+    parser.add_argument('--adapter', help='Optional PEFT adapter directory')
+    parser.add_argument('--adapter-kind', choices=['lora', 'recurrent'], default='lora')
     parser.add_argument('--passes', type=int, help='Recurrent pass count at inference')
     parser.add_argument('--output', required=True)
     parser.add_argument('--n', type=int, default=8)
@@ -156,10 +156,7 @@ def main():
     if args.adapter and args.adapter_kind == 'recurrent':
         from gos_recurrent import load_recurrence
         load_recurrence(model, args.adapter, args.passes)  # before PEFT so module names match
-    if args.adapter and args.adapter_kind == 'gos':
-        from gos_gemma import load_gos_adapter
-        model = load_gos_adapter(model, args.adapter).eval()
-    elif args.adapter:
+    if args.adapter:
         from peft import PeftModel
         model = PeftModel.from_pretrained(model, args.adapter).eval()
     rows = read_jsonl(args.eval)

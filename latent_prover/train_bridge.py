@@ -1,17 +1,14 @@
 """QLoRA training of everything the prover adds to the LM, within 12 GB: the latent bridge, the
-hypernetwork, the <bot>/<eot> embeddings, the context compressor (memory slots + projection), the looped block's gate
-and injection (if attached) and rank-16 LoRA adapters.
+hypernetwork, the <bot>/<eot> embeddings and rank-16 LoRA adapters.
 
-Traces are JSONL rows {"prompt", "completion"} plus, from main.py, {"prompt_ctx", "context"}. Latent
+Traces are JSONL rows {"prompt", "completion"}. Latent
 blocks `<bot> [latents] <eot>` are inserted before the completion positions where the model's next-token
 entropy exceeds the threshold (the inference rule), each block's length follows the inference stop rule,
 the loss is next-token CE on the completion, and the latent chain is truncated every 2 steps (TBPTT: the
 recurrent hidden state is detached). Each window (a latent block and the completion segment after it) is
 backpropagated on its own and the KV cache is then detached (Transformer-XL style): every step keeps its own
 copy of the cache for the backward pass, about 0.5 MB per token per step on a 7B model, so a whole sequence
-with its latent blocks does not fit in 12 GB. The prompt is fixed context (no gradient) unless it carries
-compressed context. With --compress-context, rows that have context are trained with their context
-compressed into vectors.
+with its latent blocks does not fit in 12 GB. The prompt is fixed context (no gradient).
 Uses PEFT (Unsloth is not required).
 """
 import argparse
@@ -24,24 +21,21 @@ import torch
 from peft import LoraConfig, get_peft_model
 from transformers import DynamicCache
 
-from latent_model import HybridLatentProver, repo_module
+from latent_model import HybridLatentProver
 from main import TRACES, model_arguments
 
 TBPTT = 2  # latent steps between detaches
 
 
-def encode(prover, row, max_len, compress=False):
+def encode(prover, row, max_len):
     """(prompt embeddings (1, P, D), completion ids (1, C)). `prompt` is the exact model input text
     (main.py writes it already chat-formatted)."""
     tok, dev = prover.tok, prover.special.device
     c = tok(row['completion'], add_special_tokens=False).input_ids[:max_len - 1] + [tok.eos_token_id]
-    if compress and row.get('context') is not None:
-        embeds = prover.prompt_embeds(row['prompt_ctx'], row['context'])
-    else:
-        p, room = tok(row['prompt'], add_special_tokens=False).input_ids, max(2, max_len - len(c))
-        if len(p) > room:  # shortcut: cuts the middle (lemmas, feedback) to keep the statement and instructions
-            p = p[:room // 3] + p[len(p) - (room - room // 3):]
-        embeds = prover.embed(torch.tensor([p], device=dev)).detach()  # nothing trainable in plain text
+    p, room = tok(row['prompt'], add_special_tokens=False).input_ids, max(2, max_len - len(c))
+    if len(p) > room:  # shortcut: cuts the middle (lemmas, feedback) to keep the statement and instructions
+        p = p[:room // 3] + p[len(p) - (room - room // 3):]
+    embeds = prover.embed(torch.tensor([p], device=dev)).detach()  # nothing trainable in plain text
     return embeds, torch.tensor([c], device=dev)
 
 
@@ -102,28 +96,25 @@ def latent_loss(prover, prompt_embeds, comp, cuts, backward=True):
     return total
 
 
-def train(prover, rows, out, epochs=1, lr=2e-4, max_len=768, max_blocks=4, compress=False, trigger_quantile=0.98,
+def train(prover, rows, out, epochs=1, lr=2e-4, max_len=768, max_blocks=4, trigger_quantile=0.98,
           log=print):
     # The latent trigger is set from the data and saved with the adapter: the model is rarely unsure on its own
     # proofs, and a fixed 2.2 nats put a latent block in 1 of 46 training steps (latent parts barely trained).
-    ents = torch.cat([completion_entropy(prover, *encode(prover, row, max_len, compress))[1:].float() for row in rows])
+    ents = torch.cat([completion_entropy(prover, *encode(prover, row, max_len))[1:].float() for row in rows])
     prover.entropy_threshold = torch.quantile(ents, trigger_quantile).item()
     log(f'entropy threshold {prover.entropy_threshold:.3f} nats (quantile {trigger_quantile} of {len(ents)} tokens)')
     prover.model = get_peft_model(prover.model, LoraConfig(
         r=16, lora_alpha=32, lora_dropout=0.0, task_type='CAUSAL_LM',
         target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']))
-    loop = getattr(prover.model.get_decoder(), 'recurrence', None)
-    if loop is not None:
-        loop.requires_grad_(True)  # PEFT froze it with the base model
-    params = [p for p in prover.parameters() if p.requires_grad]  # LoRA + latent parts + hypernetwork + loop
-    # 8-bit optimizer states on GPU: fp32 AdamW states for 122M parameters (~1 GB) do not fit beside a 7B step
+    params = [p for p in prover.parameters() if p.requires_grad]  # LoRA + latent parts + hypernetwork
+    # 8-bit optimizer states on GPU: fp32 AdamW states for ~88M parameters (~0.7 GB) do not fit beside a 7B step
     opt = (bnb.optim.AdamW8bit if params[0].is_cuda else torch.optim.AdamW)(params, lr=lr, weight_decay=0.0)
     prover.train()
     for epoch in range(epochs):
         random.shuffle(rows)
         for step, row in enumerate(rows):
             prover.hyper.reset()  # every sequence starts from the base weights
-            embeds, comp = encode(prover, row, max_len, compress)
+            embeds, comp = encode(prover, row, max_len)
             cuts = cut_points(prover, embeds.detach(), comp, max_blocks)
             loss = latent_loss(prover, embeds, comp, cuts)  # gradients accumulated inside
             torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -133,8 +124,6 @@ def train(prover, rows, out, epochs=1, lr=2e-4, max_len=768, max_blocks=4, compr
     Path(out).mkdir(parents=True, exist_ok=True)
     prover.model.save_pretrained(out)
     torch.save(prover.latent_state(), Path(out) / 'latent.pt')
-    if loop is not None:
-        repo_module('gos_recurrent').save_recurrence(prover.model, out)
     return params
 
 
@@ -146,11 +135,10 @@ def main():
     ap.add_argument('--epochs', type=int, default=1)
     ap.add_argument('--lr', type=float, default=2e-4)
     ap.add_argument('--max-len', type=int, default=768)
-    ap.add_argument('--compress-context', action='store_true', help='train with context compressed into vectors')
     args = ap.parse_args()
     rows = [json.loads(line) for line in open(args.data) if line.strip()]
-    prover = HybridLatentProver.from_pretrained(args.model, loop=args.loop)
-    train(prover, rows, args.out, args.epochs, args.lr, args.max_len, compress=args.compress_context)
+    prover = HybridLatentProver.from_pretrained(args.model)
+    train(prover, rows, args.out, args.epochs, args.lr, args.max_len)
     print(f'saved to {args.out}; peak VRAM {torch.cuda.max_memory_allocated() / 1e9:.2f} GB')
 
 

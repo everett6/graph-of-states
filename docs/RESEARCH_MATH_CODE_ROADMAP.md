@@ -6,9 +6,9 @@ Date: 2026-10-17. This file checks an external set of recommendations against wh
 ## 1. Bottom line
 
 1. **About half of the advice is already built.** `verified_rewards.py` does numeric-equivalence math checks,
-   restricted-Python and Docker unit tests. `benchmark_gos.py` already compares frozen, LoRA, a parameter-matched
-   MLP, GoS at depths 1/2/4 and five leave-one-out ablations, on the same data, seed and update budget.
-   `split_audit.py` audits leakage. Adaptive pass budgets exist.
+   restricted-Python and Docker unit tests. `benchmark_gos.py` already compares frozen, LoRA, and recurrent
+   variants on the same data, seed and update budget.
+   `split_audit.py` audits leakage.
 2. **The real gap is evidence, not machinery.** The controlled pilot scored 11/11 for every variant, including
    the frozen backbone ([CONTROLLED_RESULTS.md](../verification/CONTROLLED_RESULTS.md)). That test cannot tell
    any two variants apart. Everything else depends on an eval set with headroom.
@@ -25,9 +25,8 @@ Date: 2026-10-17. This file checks an external set of recommendations against wh
 | Replace exact-match reward | Done (see §6): configs now use `verified_rewards:grpo_verified_reward` | — |
 | Math-aware verification | `math_reward` parses numbers/fractions only | No symbolic answers (`\frac{}{}`, `\sqrt`, π, intervals, sets, tuples, matrices). Add a SymPy / `math-verify` path; keep the restricted evaluator for numbers. |
 | Code verification with tests | Restricted-Python + Docker (`docker_code_reward.py`) | No failure feedback into a repair turn; no property-based tests; no time/memory limits per case reported back. |
-| Matched comparison module | Done: frozen / LoRA / matched MLP / GoS d1–d4 / ablations | Single seed; saturated test; LoRA baseline is q/v only, rank 2 (weak baseline, see 3.4). |
-| Node specialization | Not measured (`diagnose_gos.py` is GPU/kernel diagnostics) | Node-state similarity (CKA/cosine), routing entropy per node, node-drop ablation on accuracy. |
-| Candidate search, retry, adaptive compute | `gos_tools.gated_tool_turns` (Python tool loop), adaptive passes | No best-of-N, no verifier-ranked selection, no repair loop driven by test output. |
+| Matched comparison module | Done: frozen / LoRA / recurrent | Single seed; saturated test; LoRA baseline is q/v only, rank 2 (weak baseline, see 3.4). |
+| Candidate search, retry, adaptive compute | `gos_tools.gated_tool_turns` (Python tool loop) | No best-of-N, no verifier-ranked selection, no repair loop driven by test output. |
 | Dedicated math/code data | Mix is Bespoke-Stratos / Fable / CodeFeedback | Bespoke-Stratos is already mostly R1-distilled math and code, so the advice overstates this. The missing part is **verifiable** training items (answer key or tests) for RL. |
 
 Adaptive passes are a warning sign, not a feature yet: in `verification/adaptive-results-v1.json`, at the
@@ -102,8 +101,8 @@ headroom (e.g. MATH level 4–5 numeric subset, post-cutoff LiveCodeBench easy/m
    Add unit tests for `1/2 == 0.5 == 2/4`, `\frac{1}{2}`, `\sqrt{8} == 2\sqrt{2}`, wrong-answer rejection.
 3. **Establish the non-architectural ceiling:** frozen backbone + verifier best-of-N (N=1,4,8,16) + one repair
    turn using test failures. This is the bar.
-4. **Rerun the controlled comparison on the new set:** frozen, all-linear LoRA (tuned LR), matched MLP, GoS d1,
-   GoS d4; SFT then GRPO with identical budgets; plus random-reward and format-only controls. Report pass@1,
+4. **Rerun the controlled comparison on the new set:** frozen, all-linear LoRA (tuned LR), recurrent;
+   SFT then GRPO with identical budgets; plus random-reward and format-only controls. Report pass@1,
    pass@k, tokens, latency, peak memory.
 5. **Only then node diagnostics and deep supervision:** node CKA/cosine, routing entropy, node-drop accuracy;
    try per-pass supervision. Keep or cut recursion based on step 4 numbers.
@@ -119,10 +118,7 @@ verification on the plain adapter.
   AST walker; handles `\frac`, `\sqrt[n]{}`, π, i, implicit products, tuples, sets, `x=…`, `1,000`, `%`, `°`;
   intervals/matrices are rejected as uncheckable). `math_reward` keeps the exact-rational path for plain numbers
   and falls back to SymPy; `\boxed{}` extraction now handles nested braces (the old regex rejected
-  `\boxed{\frac{1}{2}}`). `verified_rewards:grpo_verified_reward` is now the reward in all
-  `configs/gemma5070*.json`: task_spec verifier if the row has one, else SymPy check against the reference's
-  `\boxed{}` answer (Bespoke-Stratos solutions carry one), else the old exact-text match (most CodeFeedback rows;
-  those still give almost no GRPO signal).
+  `\boxed{\frac{1}{2}}`).
 - **Step 1 builder done, data not yet fetched.** `build_eval_set.py` + `configs/eval-heldout-v1.json` build rows
   with JSON-string task specs from local files: AIME 2025/2026, HMMT Feb 2025/2026 (post-cutoff; Gemma 4 card
   says Jan 2025), MATH-500 level 4–5 (pre-cutoff, report separately), LiveCodeBench v6 LeetCode functional

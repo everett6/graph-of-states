@@ -1,7 +1,6 @@
 """GRPO with verified rewards for the recurrent-depth block (or its all-linear LoRA control).
 
-train_unified.py trains only the GoS head (frozen-backbone features, risk critic). Here the trainable
-parameters live inside the network (gos_recurrent block + block LoRA, or LoRA everywhere), so log-probs come
+The trainable parameters live inside the network (gos_recurrent block + block LoRA, or LoRA everywhere), so log-probs come
 from a full forward with a chunked vocabulary projection. Each step samples a pass count (like the SFT
 benchmark) and uses it for both generation and scoring. agent_max_tools > 0 uses agent_rl.agent_rollout.
 init_adapter continues from an SFT adapter directory (e.g. runs/pilot-heldout-v1/<variant>/adapter).
@@ -135,7 +134,7 @@ def main():
     from datasets import IterableDataset
     from experiment_support import configure
     from local_gemma import load_causal_lm
-    from train_unified import load_reward, sequential_rollout
+    from agent_rl import load_reward, sequential_rollout
     from unified_data import mixed_examples
     torch.manual_seed(settings['seed'])
     base, tokenizer = load_causal_lm(settings['base_path'])

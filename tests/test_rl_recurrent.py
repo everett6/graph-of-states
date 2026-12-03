@@ -3,7 +3,7 @@ import torch
 
 from rl_recurrent import PassSchedule, RecurrentGRPOTrainer, chunked_logps
 from test_recurrent import tiny
-from test_unified import tokenizer
+from tiny_models import tokenizer
 
 
 def recurrent_model():
@@ -45,7 +45,7 @@ def test_one_grpo_step_trains_the_recurrent_block(tmp_path, mask_truncated):
     from datasets import IterableDataset
     from trl import GRPOConfig
     from gos_recurrent import recurrence_parameters, text_model
-    from train_unified import sequential_rollout
+    from agent_rl import sequential_rollout
     tok = tokenizer(); tok.padding_side = 'left'
     model = recurrent_model()
     before = [p.detach().clone() for p in recurrence_parameters(model)]

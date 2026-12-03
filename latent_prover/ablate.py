@@ -52,7 +52,7 @@ def main():
     ap.add_argument('--max-len', type=int, default=768)
     args = ap.parse_args()
     rows = [json.loads(line) for line in open(args.data) if line.strip()][:args.limit]
-    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, loop=args.loop,
+    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter,
                                                 entropy_threshold=args.entropy_threshold, latent_noise=0.0)
     prover.eval()
     loss, diffs, with_blocks = ablate(prover, rows, args.max_len)

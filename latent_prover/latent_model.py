@@ -8,18 +8,11 @@ also lets a hypernetwork generate new low-rank weights for that row from the tho
 stay until the row's next thought. With exploration on, latents are steered away from earlier attempts'. Every row of a
 batch consumes exactly one position per step (a sampled token, a forced token or a latent vector), so
 batched candidates stay aligned in one KV cache with no padding.
-
-Optional parts:
-- looped transformer: `loop=(start, end, passes)` re-runs decoder layers [start, end) with shared weights;
-- context vectors: `generate(prompt, context=[...])` compresses context strings into a few vectors.
 """
-import importlib
 import importlib.util
-import json
 import math
 import os
 import re
-import sys
 from functools import partial
 from pathlib import Path
 
@@ -37,14 +30,6 @@ BOT, EOT = '<bot>', '<eot>'
 LATENT = -1  # marker in output ids: "fed bridge(h) here instead of a token"
 VRAM_BUDGET = 9.5e9  # bytes; generate() splits the batch so model + KV cache stays under this
 SYMPY_BLOCK = re.compile(r'<sympy>(.*?)</sympy>', re.S)
-CONTEXT_SLOT = '{{context}}'  # generate(prompt, context=...) puts the compressed context vectors here
-REPO = Path(__file__).resolve().parent.parent  # the repository root (gos_recurrent.py)
-
-
-def repo_module(name):
-    if str(REPO) not in sys.path:
-        sys.path.append(str(REPO))  # appended, so this package's own modules win on name clashes
-    return importlib.import_module(name)
 
 
 class LatentBridge(nn.Module):
@@ -53,8 +38,7 @@ class LatentBridge(nn.Module):
     It lies on the embedding manifold; a raw hidden state fed back as input does not, and that fails (HRPO,
     Yue et al. 2025, which also gates hidden-state features in from zero). The gate starts at zero, so an
     untrained bridge is Soft Thinking and training learns how much of the hidden state to add. The norm
-    starts at the input-embedding RMS and the MLP's output layer at zero. Without `soft` (the context
-    compressor's memory slots predict no token) it returns x + MLP(x), ungated."""
+    starts at the input-embedding RMS and the MLP's output layer at zero."""
 
     def __init__(self, hidden, embed_rms=1.0):
         super().__init__()
@@ -66,10 +50,10 @@ class LatentBridge(nn.Module):
         nn.init.zeros_(self.down.bias)
         self.gate = nn.Parameter(torch.zeros(hidden))
 
-    def forward(self, h, soft=None):
+    def forward(self, h, soft):
         x = self.norm(h)
         x = x + self.down(nn.functional.silu(self.up(x)))
-        return x if soft is None else soft + self.gate * x
+        return soft + self.gate * x
 
 
 class HyperNetwork(nn.Module):
@@ -84,7 +68,7 @@ class HyperNetwork(nn.Module):
     Targets: attention o_proj of every 4th layer in the top half. The heads emit whole weight matrices, as
     LoRA-generating hypernetworks do, not a mix of fixed ones. head_B starts at zero and a row has no
     generated weights before its first thought, so an untrained hypernetwork is the base model. Forward hooks
-    apply the weights, so they reach the frozen 4-bit layers under PEFT and every pass of a looped block.
+    apply the weights, so they reach the frozen 4-bit layers under PEFT.
     """
 
     def __init__(self, hidden, targets, rank=8, code=64):
@@ -125,16 +109,6 @@ class HyperNetwork(nn.Module):
                         for (A, B), head_a, head_b in zip(self.weights, self.head_A, self.head_B)]
 
 
-def attach_loop(model, start, end, passes):
-    """Looped transformer via the repository's gos_recurrent: decoder layers [start, end) run `passes`
-    times with shared weights. Pass 1 is the original computation; each extra pass is
-    s <- s + gate * (block(s + inject(e)) - s) with zero-initialised gate and inject, so an untrained loop
-    is exactly the base model. Every pass has its own KV-cache slots, so cached decoding stays exact."""
-    if getattr(model.config, 'layer_types', None) is None:  # Llama configs have none; all layers are global
-        model.config.layer_types = ['full_attention'] * model.config.num_hidden_layers
-    return repo_module('gos_recurrent').attach_recurrence(model, start, end, passes)
-
-
 def load_tokenizer(name):
     """AutoTokenizer, unless it cannot round-trip code. transformers 5 rebuilds DeepSeek-Prover-V2's tokenizer
     as a SentencePiece-style LlamaTokenizer that drops newlines; its tokenizer.json pipeline is correct."""
@@ -157,7 +131,7 @@ def sample(logits, temperature, top_p):
 class HybridLatentProver(nn.Module):
     def __init__(self, model, tokenizer, entropy_threshold=2.2, latent_steps=3, min_latent_steps=1,
                  halt_motion=0.05, halt_entropy=0.1, max_latent_episodes=8, latent_noise=0.0,
-                 novelty=0.1, memory_slots=8, context_chunk=128):
+                 novelty=0.1):
         super().__init__()
         self.model, self.tok = model, tokenizer
         self.entropy_threshold, self.max_latent_episodes = entropy_threshold, max_latent_episodes
@@ -165,7 +139,6 @@ class HybridLatentProver(nn.Module):
         self.halt_motion, self.halt_entropy = halt_motion, halt_entropy
         self.latent_noise = latent_noise  # exploration: Gaussian noise on latents, relative to their std
         self.novelty = novelty  # push away from earlier attempts' thoughts, relative to |z| (explore)
-        self.context_chunk = context_chunk
         tokenizer.add_tokens([BOT, EOT], special_tokens=True)
         self.bot_id, self.eot_id = tokenizer.convert_tokens_to_ids([BOT, EOT])
         if len(tokenizer) > model.get_input_embeddings().num_embeddings:
@@ -174,25 +147,19 @@ class HybridLatentProver(nn.Module):
         rows = weight[::16].float()  # a row sample is enough for scale statistics
         dim, rms, dev = weight.shape[1], rows.pow(2).mean().sqrt().item(), weight.device
         self.bridge = LatentBridge(dim, rms).to(dev)
-        decoder = model.get_decoder()  # a looped block wraps the layers; hook the originals
-        layers = getattr(decoder, '_recurrence_spec', {}).get('base_layers') or list(decoder.layers)
+        layers = model.get_decoder().layers
         self.hyper = HyperNetwork(dim, [layer.self_attn.o_proj for layer in layers[len(layers) // 2::4]]).to(dev)
         # Trainable <bot>/<eot> input embeddings kept outside the frozen embedding matrix, so training
         # them needs no optimizer state for the whole vocabulary.
         self.special = nn.Parameter(rows.mean(0) + rows.std(0) * torch.randn(2, dim, device=dev))
-        # Context compression: learned memory slots read each context chunk; ctx_proj maps their states
-        # onto the embedding scale.
-        self.memory = nn.Parameter(rows.mean(0) + rows.std(0) * torch.randn(memory_slots, dim, device=dev))
-        self.ctx_proj = LatentBridge(dim, rms).to(dev)
         gen_eos = model.generation_config.eos_token_id if model.generation_config else None
         self.eos = {tokenizer.eos_token_id, *(gen_eos if isinstance(gen_eos, list) else [gen_eos])} - {None}
 
     @classmethod
-    def from_pretrained(cls, name=MODEL_ID, adapter=None, loop=None, **kw):
+    def from_pretrained(cls, name=MODEL_ID, adapter=None, **kw):
         """4-bit NF4 weights, bf16 compute, FlashAttention-2 when installed (else SDPA). `adapter` is a
-        train_bridge.py output dir (LoRA, latent.pt, optional recurrence.*). `loop=(start, end, passes)`
-        attaches a looped block (see attach_loop); a saved loop is restored with `passes` overridable.
-        entropy_threshold=None (or absent) uses the adapter's calibrated threshold, else the default."""
+        train_bridge.py output dir (LoRA, latent.pt). entropy_threshold=None (or absent) uses the adapter's
+        calibrated threshold, else the default."""
         threshold = kw.pop('entropy_threshold', None)
         attn = 'flash_attention_2' if importlib.util.find_spec('flash_attn') else 'sdpa'
         quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
@@ -200,12 +167,6 @@ class HybridLatentProver(nn.Module):
         model = AutoModelForCausalLM.from_pretrained(name, quantization_config=quant, dtype=torch.bfloat16,
                                                      attn_implementation=attn, device_map={'': 0})
         saved = torch.load(Path(adapter) / 'latent.pt', map_location='cpu') if adapter else None
-        if adapter and (Path(adapter) / 'recurrence.json').exists():
-            spec = json.loads((Path(adapter) / 'recurrence.json').read_text())
-            attach_loop(model, spec['start'], spec['end'], loop[2] if loop else spec['passes']).load_state_dict(
-                torch.load(Path(adapter) / 'recurrence.pt', map_location='cpu'))
-        elif loop:
-            attach_loop(model, *loop)
         prover = cls(model.eval(), load_tokenizer(name), **kw)
         if adapter:
             from peft import PeftModel
@@ -217,15 +178,13 @@ class HybridLatentProver(nn.Module):
 
     def latent_state(self):
         """Everything trainable outside the LM: saved as latent.pt by train_bridge.py."""
-        return {'special': self.special.data, 'memory': self.memory.data, 'bridge': self.bridge.state_dict(),
-                'ctx_proj': self.ctx_proj.state_dict(), 'hyper': self.hyper.state_dict(),
+        return {'special': self.special.data, 'bridge': self.bridge.state_dict(), 'hyper': self.hyper.state_dict(),
                 'entropy_threshold': self.entropy_threshold}
 
     def load_latent_state(self, state):
+        # older latent.pt files also hold 'memory' and 'ctx_proj' (the removed context compressor): ignored
         self.special.data.copy_(state['special'])
-        self.memory.data.copy_(state['memory'])
         self.bridge.load_state_dict(state['bridge'])
-        self.ctx_proj.load_state_dict(state['ctx_proj'])
         self.hyper.load_state_dict(state['hyper'])
         self.entropy_threshold = float(state.get('entropy_threshold', self.entropy_threshold))
 
@@ -287,30 +246,10 @@ class HybridLatentProver(nn.Module):
         return steps >= self.latent_steps or (steps >= self.min_latent_steps and motion < self.halt_motion
                                               and entropy_change < self.halt_entropy)
 
-    def compress(self, texts):
-        """Context strings -> (n_vectors, D) input embeddings. Every `context_chunk` tokens are read by the
-        decoder followed by the learned memory slots; the slots' final hidden states (through ctx_proj)
-        replace the chunk, e.g. 128 tokens -> 8 vectors (gist-token / ICAE style). Untrained slots carry
-        little information: train with train_bridge.py on traces that include context first."""
-        dtype, n = self.model.get_input_embeddings().weight.dtype, len(self.memory)
-        ids = [self.tok(t, add_special_tokens=False).input_ids for t in texts]
-        vectors = []
-        for chunk in (x[i:i + self.context_chunk] for x in ids for i in range(0, len(x), self.context_chunk)):
-            e = torch.cat([self.embed(torch.tensor([chunk], device=self.special.device)),
-                           self.memory[None].to(dtype)], 1)
-            h = self.model.get_decoder()(inputs_embeds=e, use_cache=False).last_hidden_state[0, -n:]
-            vectors.append(self.ctx_proj(h.to(self.ctx_proj.norm.weight.dtype)).to(dtype))
-        return torch.cat(vectors) if vectors else self.memory.new_zeros(0, self.memory.shape[1], dtype=dtype)
-
-    def prompt_embeds(self, prompt, context=None):
-        """(1, T, D) prompt embeddings; with `context`, CONTEXT_SLOT in the prompt becomes compress(context)."""
-        def embed_text(text):
-            ids = self.tok(text, return_tensors='pt', add_special_tokens=False).input_ids
-            return self.embed(ids.to(self.special.device))
-        if context is None:
-            return embed_text(prompt)
-        left, right = prompt.split(CONTEXT_SLOT)
-        return torch.cat([embed_text(left), self.compress(context)[None], embed_text(right)], 1)
+    def prompt_embeds(self, prompt):
+        """(1, T, D) prompt embeddings."""
+        ids = self.tok(prompt, return_tensors='pt', add_special_tokens=False).input_ids
+        return self.embed(ids.to(self.special.device))
 
     # ---- generation -------------------------------------------------------------------------------
     def rows_that_fit(self, n, total_len):
@@ -320,23 +259,21 @@ class HybridLatentProver(nn.Module):
         cfg = self.model.config.get_text_config()
         kv_heads = getattr(cfg, 'num_key_value_heads', None) or cfg.num_attention_heads
         head_dim = getattr(cfg, 'head_dim', None) or cfg.hidden_size // cfg.num_attention_heads
-        # num_hidden_layers counts every looped pass: each has its own cache slots
         per_row = 2 * cfg.num_hidden_layers * kv_heads * head_dim * 2 * total_len  # K and V in bf16
         free = VRAM_BUDGET - torch.cuda.memory_allocated() - 1.5e9  # activations, logits, allocator slack
         return max(1, min(n, int(free // per_row)))
 
     @torch.no_grad()
-    def generate(self, prompt, n=1, max_new_tokens=1024, temperature=0.8, top_p=0.95, tool=None, context=None,
-                 avoid=None):
+    def generate(self, prompt, n=1, max_new_tokens=1024, temperature=0.8, top_p=0.95, tool=None, avoid=None):
         """Sample `n` continuations of `prompt`. `tool(code) -> str` runs each completed <sympy> block and
-        its output is fed back as `<result>...</result>`. `context` (list of strings) is compressed into
-        vectors at CONTEXT_SLOT. `avoid` (K, D): earlier latent thoughts to steer away from (see explore).
+        its output is fed back as `<result>...</result>`. `avoid` (K, D): earlier latent thoughts to steer
+        away from (see explore).
         `max_new_tokens` counts every position (tokens, latents, tool output).
         Returns dicts: text (with <bot><eot> markers), clean (markers and special tokens removed), ids
         (LATENT for latent positions), latent_episodes, latent_lengths, trigger_entropies, thoughts (the
         latents fed, (k, D) on CPU)."""
-        self.hyper.reset()  # base weights for the prompt and the context compressor
-        embeds = self.prompt_embeds(prompt, context)
+        self.hyper.reset()  # base weights for the prompt
+        embeds = self.prompt_embeds(prompt)
         chunk = self.rows_that_fit(n, embeds.shape[1] + max_new_tokens)
         results = []
         while len(results) < n:

@@ -4,11 +4,9 @@
   "seed": 17,
   "steps": 400,
   "sequence_length": 640,
-  "width": 128,
   "learning_rate": 0.0002,
   "eval_per_kind": 10,
   "max_new_tokens": 512,
-  "profile_new_tokens": 4,
   "logit_chunk": 4,
   "depths": [
     4
@@ -17,9 +15,6 @@
   "validation_rows": 8,
   "local_data": [],
   "near_duplicate_threshold": 0.8,
-  "measure_eviction_quality": false,
-  "cache_quality_tokens": 16,
-  "ablations": [],
   "lora_targets": "all-linear",
   "lora_rank": 8,
   "lora_learning_rate": 0.0002,
@@ -44,15 +39,6 @@
     "lcb_v6_leetcode": 25
   },
   "extra_variants": [
-    {
-      "name": "gos-deep-supervision-d4",
-      "worker": "gos",
-      "depth": 4,
-      "enhancements": {
-        "deep_supervision": true,
-        "thermal": false
-      }
-    },
     {
       "name": "recurrent-block18-24-p4",
       "worker": "recurrent",

@@ -56,8 +56,6 @@ Transformers 5.17.0 / CUDA PyTorch installation.
 - No external datasets or model weights were downloaded. The real Gemma 12B
   model and the public corpora have not been trained or memory-profiled here.
 
-See `UNIFIED_TRAINING.md` for the production recipes and limitations.
-
 ## 2026-10-08 — memory, cognition, tool and runtime extensions
 
 - RTX 5070 / SM120 / PyTorch 2.14.0+cu130 verified directly; GPU driver is available.
@@ -82,8 +80,6 @@ See `UNIFIED_TRAINING.md` for the production recipes and limitations.
   blocked by this session's Docker socket permissions; no host-code fallback.
 - Quantization timings and storage measurements: `verification/gpu-diagnostics.json`.
   Per-stage synthetic integration metrics: `verification/integration-results.json`.
-  Reproduce the full path with `scripts/verify_offline_pipeline.py` (optional
-  `--deepspeed`). It creates tiny random weights locally and reads no remote data.
 - Random tiny-model test reward is zero; these are pipeline checks, not reasoning
   benchmarks. Real 12B/4096-token capacity and answer quality remain unmeasured.
 

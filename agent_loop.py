@@ -138,7 +138,7 @@ def main():
     parser.add_argument('--eval', required=True, help='Task JSONL (held-out set, or training tasks with --collect)')
     parser.add_argument('--base-path', required=True)
     parser.add_argument('--adapter')
-    parser.add_argument('--adapter-kind', choices=['gos', 'lora', 'recurrent'], default='lora')
+    parser.add_argument('--adapter-kind', choices=['lora', 'recurrent'], default='lora')
     parser.add_argument('--passes', type=int, help='Recurrent pass count at inference')
     parser.add_argument('--output', required=True)
     parser.add_argument('--n', type=int, default=1)
@@ -159,10 +159,7 @@ def main():
     if args.adapter_kind == 'recurrent' and args.adapter:
         from gos_recurrent import load_recurrence
         load_recurrence(model, args.adapter, args.passes)
-    if args.adapter and args.adapter_kind == 'gos':
-        from gos_gemma import load_gos_adapter
-        model = load_gos_adapter(model, args.adapter).eval()
-    elif args.adapter:
+    if args.adapter:
         from peft import PeftModel
         model = PeftModel.from_pretrained(model, args.adapter).eval()
     rows = read_jsonl(args.eval)

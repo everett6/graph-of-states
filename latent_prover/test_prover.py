@@ -19,7 +19,7 @@ from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM  # noqa: E4
 from ablate import ablate  # noqa: E402
 import conjecture  # noqa: E402
 import latent_model  # noqa: E402
-from latent_model import BOT, CONTEXT_SLOT, EOT, LATENT, HybridLatentProver, attach_loop, load_tokenizer  # noqa: E402
+from latent_model import BOT, EOT, LATENT, HybridLatentProver, load_tokenizer  # noqa: E402
 from library import HERE, LemmaLibrary, signatures  # noqa: E402
 import main  # noqa: E402
 from search import ProofGraph, goal_to_statement  # noqa: E402
@@ -137,26 +137,20 @@ def test_library_retrieval_and_save(tmp_path):
 
 
 def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
-    """Looped block + compressed context: one step trains LoRA, the bridge, the hypernetwork,
-    <bot>/<eot>, the memory slots and projection, and the loop's gate/injection, and nothing else."""
-    model = tiny_model(tiny.tok)
-    attach_loop(model, 1, 2, passes=2)
-    prover = tiny_prover(tiny.tok, model)
-    rows = [{'prompt': 'Prove: ', 'prompt_ctx': f'Use {CONTEXT_SLOT} to prove: ',
-             'context': ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'], 'completion': 'theorem t : 1 = 1 := by rfl'}]
-    memory = prover.memory.detach().clone()
-    train(prover, rows, tmp_path / 'ckpt', max_len=64, max_blocks=2, compress=True, trigger_quantile=0.0, log=lambda *_: None)
+    """One step trains LoRA, the bridge, the hypernetwork and <bot>/<eot>, and nothing else."""
+    prover = tiny_prover(tiny.tok)
+    rows = [{'prompt': 'Prove: ', 'completion': 'theorem t : 1 = 1 := by rfl'}]
+    train(prover, rows, tmp_path / 'ckpt', max_len=64, max_blocks=2, trigger_quantile=0.0, log=lambda *_: None)
     trainable = [n for n, p in prover.named_parameters() if p.requires_grad]
-    allowed = ('bridge.', 'hyper.', 'special', 'memory', 'ctx_proj.')
-    assert trainable and all('lora_' in n or '.recurrence.' in n or n.startswith(allowed) for n in trainable)
-    assert any('.recurrence.' in n for n in trainable)
+    allowed = ('bridge.', 'hyper.', 'special')
+    assert trainable and all('lora_' in n or n.startswith(allowed) for n in trainable)
     assert prover.bridge.gate.abs().sum() > 0 and prover.hyper.head_B[0].weight.abs().sum() > 0  # zero-init outputs learned
-    assert prover.model.get_decoder().recurrence.gate.abs().sum() > 0 and not torch.equal(prover.memory, memory)
     ckpt = tmp_path / 'ckpt'
-    assert all((ckpt / f).exists() for f in ('latent.pt', 'adapter_config.json', 'recurrence.json', 'recurrence.pt'))
+    assert all((ckpt / f).exists() for f in ('latent.pt', 'adapter_config.json'))
     fresh = tiny_prover(tiny.tok)
-    fresh.load_latent_state(torch.load(ckpt / 'latent.pt'))
-    torch.testing.assert_close(fresh.memory, prover.memory.detach())
+    old = {'memory': torch.zeros(8, 64), 'ctx_proj': {}}  # keys of a latent.pt saved before the compressor was removed
+    fresh.load_latent_state({**torch.load(ckpt / 'latent.pt'), **old})
+    torch.testing.assert_close(fresh.bridge.gate, prover.bridge.gate.detach())
     assert fresh.entropy_threshold == prover.entropy_threshold != 2.2  # calibrated trigger travels with the adapter
     torch.testing.assert_close(fresh.hyper.head_B[0].weight, prover.hyper.head_B[0].weight.detach())
 
@@ -268,37 +262,6 @@ def test_latent_noise_gives_each_candidate_its_own_trajectory(tiny, monkeypatch)
         assert torch.equal(fed[2][0], fed[2][1]) == (noise == 0.0)
 
 
-def test_looped_block_starts_as_base_model_and_caches_every_pass(tiny):
-    model = tiny_model(tiny.tok)
-    prover = tiny_prover(tiny.tok, model)
-    ids = tiny.tok('theorem t : 1 = 1', return_tensors='pt').input_ids
-    with torch.no_grad():
-        _, base = prover.step(prover.embed(ids), DynamicCache(), all_logits=True)
-        loop = attach_loop(model, 1, 2, passes=3)  # layer 1 runs 3 times
-        cache = DynamicCache()
-        _, looped = prover.step(prover.embed(ids), cache, all_logits=True)
-        torch.testing.assert_close(looped, base)  # zero-initialised gate: exactly the base model
-        assert len(cache.layers) == 4 and model.config.num_hidden_layers == 4  # 1 + 1 + 2 extra passes
-        loop.gate.fill_(1.0)
-        _, changed = prover.step(prover.embed(ids), DynamicCache(), all_logits=True)
-    assert not torch.allclose(changed, base)  # the extra passes really run
-    out = prover.generate('x', n=2, max_new_tokens=12, temperature=0)
-    assert all(o['latent_episodes'] for o in out)
-
-
-def test_context_is_compressed_into_vectors(tiny):
-    context = ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n ' * 12, 'short note']
-    n_tokens = [len(tiny.tok(c, add_special_tokens=False).input_ids) for c in context]
-    vectors = tiny.compress(context)
-    chunks = sum(-(-n // tiny.context_chunk) for n in n_tokens)
-    assert vectors.shape == (chunks * len(tiny.memory), 64) and sum(n_tokens) > vectors.shape[0]
-    prompt = f'Lemmas: {CONTEXT_SLOT}\nProve it.'
-    left, right = (len(tiny.tok(t, add_special_tokens=False).input_ids) for t in prompt.split(CONTEXT_SLOT))
-    with torch.no_grad():
-        assert tiny.prompt_embeds(prompt, context).shape[1] == left + vectors.shape[0] + right
-    assert len(tiny.generate(prompt, n=2, max_new_tokens=8, context=context)) == 2
-
-
 def test_hypernetwork_starts_as_base_model_and_rewrites_each_rows_weights(tiny):
     """Generated weights reach the model only through the zero-initialised B head; a row's thought rewrites
     that row's weights alone; generation starts and ends on the base weights and thinking changes its output."""
@@ -371,7 +334,7 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
     calls, prompts = [], []
 
-    def generate(prompt, n=1, context=None, **_):
+    def generate(prompt, n=1, **_):
         name = prompt.split('theorem ', 1)[1].split()[0]
         prompts.append(prompt)
         helper = next((w for w in prompt.split() if w.startswith('Discovered.')), None)
@@ -397,7 +360,7 @@ def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
     assert proof == f'theorem Discovered.add_comm_test (a b : ℕ) : a + b = b + a := by\n  exact (Discovered.{child} a b).symm'
     assert f'Discovered.{child}' in library.source()
     traces = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
-    assert len(traces) == 2 and all(CONTEXT_SLOT in t['prompt_ctx'] and t['context'] for t in traces)
+    assert len(traces) == 2 and all(set(t) == {'prompt', 'completion'} for t in traces)
 
 
 def test_graph_search_returns_root_proved_by_its_own_subgoal(tiny, tmp_path, monkeypatch):
@@ -444,10 +407,9 @@ def downloaded(name):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not downloaded(GPU_MODEL), reason=f'needs CUDA and {GPU_MODEL}')
 def test_gpu_vram_and_end_to_end_proof(tmp_path, monkeypatch):
-    """Everything on: looped block (layers 13-16 twice), hypernetwork, latent noise with novelty search, adaptive latent length,
-    one compressed-context generation (untrained slots: mechanics and VRAM only), graph search."""
+    """Everything on: hypernetwork, latent noise with novelty search, adaptive latent length, graph search."""
     monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
-    prover = HybridLatentProver.from_pretrained(GPU_MODEL, loop=(13, 17, 2), latent_noise=0.1)
+    prover = HybridLatentProver.from_pretrained(GPU_MODEL, latent_noise=0.1)
     torch.cuda.reset_peak_memory_stats()
     prover.entropy_threshold = 0.0  # force the latent loop on the real model
     forced = prover.generate('theorem t (n : Nat) : n + 0 = n := by', n=4, max_new_tokens=32)
@@ -461,16 +423,11 @@ def test_gpu_vram_and_end_to_end_proof(tmp_path, monkeypatch):
     prover.entropy_threshold = 2.2
     library = LemmaLibrary(tmp_path / 'discovered.lean')
     statement = 'theorem add_comm_test (a b : Nat) : a + b = b + a'
-    prompt, prompt_ctx, context = main.build_prompt(prover.tok, statement, library.retrieve('(a b : Nat) : a + b = b + a'), '')
-    with torch.no_grad():
-        full, compressed = len(prover.tok(prompt).input_ids), prover.prompt_embeds(prompt_ctx, context).shape[1]
-    assert compressed < full and len(prover.generate(prompt_ctx, n=4, max_new_tokens=64, context=context)) == 4
     log = []
     proof = main.prove(statement, prover, library, rounds=3, log=log.append)
     peak_alloc, peak_reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
     print(f'\n{GPU_MODEL}: forced latent lengths {[o["latent_lengths"] for o in forced]}; similarity to earlier '
-          f'thoughts {plain:.4f} plain vs {novel:.4f} with novelty search; prompt {full} tokens -> '
-          f'{compressed} positions compressed\n' + '\n'.join(log) + f'\nproof:\n{proof}\n'
+          f'thoughts {plain:.4f} plain vs {novel:.4f} with novelty search\n' + '\n'.join(log) + f'\nproof:\n{proof}\n'
           f'peak VRAM allocated {peak_alloc / 1e9:.2f} GB, reserved {peak_reserved / 1e9:.2f} GB')
     assert proof is not None and novel < plain
     assert peak_reserved < 10e9

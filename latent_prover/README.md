@@ -4,14 +4,13 @@ A prototype prover around `deepseek-ai/DeepSeek-Prover-V2-7B` (4-bit NF4, bf16 c
 measures the entropy of every next-token distribution. When the entropy is high, it thinks in hidden-state
 space (`<bot>` + latent steps + `<eot>`) until its state settles, then writes the next token. A search over a
 graph of proof states, biased toward states it has not seen, decides what to prove next. Candidates are checked
-with SymPy on small cases and then compiled by Lean 4 against Mathlib. Optional: a looped transformer block,
-context (lemmas, feedback) compressed into a few vectors. Inside the latent loop, a hypernetwork generates new weights
+with SymPy on small cases and then compiled by Lean 4 against Mathlib. Inside the latent loop, a hypernetwork generates new weights
 for a few of the model's own layers from each latent thought, and latent thoughts are steered away from those
 of earlier failed attempts (novelty search).
 
 | File | Role |
 |---|---|
-| `latent_model.py` | `HybridLatentProver`: 4-bit loading, latent bridge, hypernetwork, entropy-triggered latent decoding with adaptive length, exploration noise and latent novelty search, looped block, context compression, `<sympy>` tool calls, VRAM-aware batching |
+| `latent_model.py` | `HybridLatentProver`: 4-bit loading, latent bridge, hypernetwork, entropy-triggered latent decoding with adaptive length, exploration noise and latent novelty search, `<sympy>` tool calls, VRAM-aware batching |
 | `search.py` | Graph of proof states with a count-based novelty bonus; Lean goal state → theorem statement |
 | `verifier.py` | Lean 4 + Mathlib check: a persistent `lean --server` that loads Mathlib once, else `lake env lean --stdin --json` (both sandboxed) |
 | `tools.py` | Sandboxed `<sympy>` execution; finite counterexample check (n = 1..5) for simple Lean conjectures |
@@ -20,7 +19,7 @@ of earlier failed attempts (novelty search).
 | `evaluate.py` | Pass rate on a Lean task file (e.g. `../data/lean/minif2f-test.jsonl`), fresh lemma library per problem, resumable; verified proofs become training traces |
 | `conjecture.py` | The prover poses its own theorems from two remembered ones, Lean screens them (ill-formed, trivial or already in Mathlib, refuted, duplicate), survivors go to the search; proofs become lemmas, seeds and traces |
 | `ablate.py` | Held-out loss with latent off, latent without the hypernetwork, and both on (same weights, same tokens): do they help? |
-| `train_bridge.py` | QLoRA (PEFT): trains the bridge, the hypernetwork, `<bot>/<eot>`, the context compressor, the loop's gate/injection and rank-16 LoRA, with TBPTT every 2 latent steps |
+| `train_bridge.py` | QLoRA (PEFT): trains the bridge, the hypernetwork, `<bot>/<eot>` and rank-16 LoRA, with TBPTT every 2 latent steps |
 | `test_prover.py` | Dry-run tests (CPU tiny model, Lean, GPU) |
 
 ## Setup (Ubuntu 22.04/24.04 or WSL2)
@@ -77,21 +76,12 @@ hf download deepseek-ai/DeepSeek-Prover-V2-7B
 python main.py "theorem add_comm_test (a b : Nat) : a + b = b + a" --rounds 4
 ```
 
-Everything on (DeepSeek-Prover-V2-7B has 30 layers; this re-runs layers 13–16 once more):
-
-```bash
-python main.py "theorem add_comm_test (a b : Nat) : a + b = b + a" --loop 13 17 2 --beam 2 --latent-noise 0.1
-```
-
-`--compress-context` feeds lemmas and feedback as vectors instead of text. Use it only with an adapter trained
-with `train_bridge.py --compress-context`; untrained memory slots carry little information.
-
 Each verified proof is added to `discovered_lemmas.lean` as `Discovered.<name>`, together with every `have`
 subgoal that compiled on its own. Discovered lemmas are retrieved like Mathlib lemmas and are placed before
 every later Lean check. Verified proofs are also written to `traces.jsonl` for training:
 
 ```bash
-python train_bridge.py --data traces.jsonl --out bridge_ckpt --loop 13 17 2 --compress-context
+python train_bridge.py --data traces.jsonl --out bridge_ckpt
 ```
 
 ```bash
@@ -135,8 +125,7 @@ pytest -q test_prover.py
 
 The CPU tests use a tiny random Llama. Its near-uniform logits always exceed the entropy threshold, so the test
 checks the exact `<bot> L L L <eot>` pattern, adaptive episode lengths at both bounds, per-candidate latent
-noise, KV-cache consistency against a full pass, that an untrained loop equals the base model, context
-compression, that the hypernetwork starts as the base model and rewrites each row's weights alone, that novelty search
+noise, KV-cache consistency against a full pass, that the hypernetwork starts as the base model and rewrites each row's weights alone, that novelty search
 moves latents away from earlier thoughts, goal-state parsing, graph scoring, a search
 that proves the root through a stuck state, mid-generation `<sympy>`, the finite checker, retrieval, and one
 training step of every added part. The Lean test compiles `add_comm_test`. The GPU test turns every part on
@@ -178,8 +167,7 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
     thought. Every sequence starts from the base weights, and nothing is written back to disk.
   - **Starts as the base model.** The `B` head starts at zero, so an untrained hypernetwork is exactly the base
     model (tested).
-  - **Applied through forward hooks.** It therefore reaches the frozen 4-bit weights under LoRA and every pass of
-    the looped block.
+  - **Applied through forward hooks.** It therefore reaches the frozen 4-bit weights under LoRA.
   - **Cost.** About 17 M parameters (68 MB in fp32), trained by `train_bridge.py`.
 - **Novel thinking.** Exploration works at four levels:
   1. **Which goal.** The graph's count-based bonus makes unvisited proof states score highest.
@@ -195,14 +183,6 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
      the first version measured no effect on the real model: it picked the least similar of 4 random noise
      draws, and that moves a 4096-dimensional vector almost nowhere in any one direction.
   4. **Which weights.** New thoughts generate new hypernetwork weights.
-- **Looped transformer (`loop=(start, end, passes)`).** Uses `../gos_recurrent.py`: layers `[start, end)` run
-  `passes` times with shared weights, `s ← s + gate·(block(s + inject(e)) − s)`. `gate` and `inject` start at
-  zero, so an untrained loop is exactly the base model (tested); training makes the extra passes contribute.
-  Each pass has its own KV-cache slots, which the VRAM budget counts.
-- **Context vectors.** `compress(texts)` reads every 128 context tokens followed by 8 learned memory slots, and
-  the slots' final hidden states (through a projection like the bridge) replace those tokens: 16× fewer KV
-  positions. The prompt marks the spot with `{{context}}`. `main.py` records `prompt_ctx` and `context` in every
-  trace so the compressor can be trained on the same proofs.
 - **Graph search (`search.py`).** Nodes are goals (`binders : type`); the same state reached twice is one node.
   Children are `have` subgoals and the goal states Lean reports where an attempt got stuck. Each round expands
   the `beam` open nodes with the best score `1/sqrt(visits + times reached) + share of children proved −
@@ -253,8 +233,7 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 
 ## Known limits
 
-- None of the new parts is trained yet. The hypernetwork, loop and compressor start as no-ops or near no-ops (the
-  compressor is off by default), but a latent episode is never a no-op. It inserts five positions
+- None of the new parts is trained yet. The hypernetwork starts as a no-op, but a latent episode is never a no-op. It inserts five positions
   (`<bot>`, 3 latents, `<eot>`) that the model has never seen. Untrained, this measurably damages output: on
   `mul_comm`, both samples with latent thinking on contained stray words or looped tactics, and both samples with
   it off were clean. That held for the soft-token bridge as well. Use `--entropy-threshold 1e9` until an adapter
@@ -272,7 +251,8 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 
 - TBPTT cuts the recurrent latent chain every 2 steps. The KV cache is detached after each latent block, so a
   completion token's gradient stops at the previous block (Transformer-XL style).
-- The prompt is fixed context in training (no gradient into the prompt positions), except for compressed context.
+- The prompt is fixed context in training (no gradient into the prompt positions).
+- Removed: the looped block and the context compressor, never trained or measured.
 - Signature parsing is regex-based. Pattern-matching declarations get truncated signatures, which is fine for retrieval.
 - Without bubblewrap, `<sympy>` code runs with CPU and memory limits only.
 - RAM: the prover process holds about 1.75 GB of ordinary memory, of which the Mathlib signatures and

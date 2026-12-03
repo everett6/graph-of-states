@@ -16,7 +16,7 @@ import textwrap
 
 import torch
 
-from latent_model import CONTEXT_SLOT, MODEL_ID, HybridLatentProver
+from latent_model import MODEL_ID, HybridLatentProver
 from library import HERE, LemmaLibrary
 from search import ProofGraph, goal_to_statement
 from tools import finite_check, run_sympy
@@ -83,15 +83,13 @@ def subgoals(tactics):
 
 
 def build_prompt(tok, statement, lemmas, feedback):
-    """(prompt, prompt_ctx, context): the full prompt, and the same prompt with lemmas and feedback moved
-    out of the text into `context` (to be compressed into vectors at CONTEXT_SLOT)."""
+    """The chat-formatted prompt with the lemmas and feedback."""
     def chat(text):
         if not tok.chat_template:
             return text
         return tok.apply_chat_template([{'role': 'user', 'content': text}], tokenize=False,
                                        add_generation_prompt=True, enable_thinking=False)
-    prompt = chat(PROMPT.format(statement=statement, lemmas='\n'.join(lemmas) or '(none)', feedback=feedback))
-    return prompt, chat(PROMPT.format(statement=statement, lemmas=CONTEXT_SLOT, feedback='')), lemmas + [feedback] * bool(feedback)
+    return chat(PROMPT.format(statement=statement, lemmas='\n'.join(lemmas) or '(none)', feedback=feedback))
 
 
 def failure_note(binders, typ, tactics, result):
@@ -99,7 +97,7 @@ def failure_note(binders, typ, tactics, result):
     return f'\nA previous attempt:\n```lean4\n{decl("goal", binders, typ, tactics)}\n```\nfailed with Lean errors:\n{errors}\n'
 
 
-def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024, compress=False, log=print, opens=''):
+def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024, log=print, opens=''):
     """Graph-of-states search (search.ProofGraph). Each round expands up to `beam` open goals with n // beam
     candidates each, verifies every new attempt and `have` subgoal in one Lean run, then grows the graph
     from subgoals and stuck goal states. `opens` (e.g. 'open Real Nat') goes before the statement in the prompt
@@ -127,12 +125,10 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
         for node in nodes:
             node.visits += 1
             helpers = [f'theorem Discovered.{c.name} {c.binders} : {c.typ}' for c in node.children if c.proved]
-            prompt, prompt_ctx, context = build_prompt(prover.tok, head + decl(node.name, node.binders, node.typ, 'sorry'),
-                                                       helpers + library.retrieve(f'{node.binders} : {node.typ}'),
-                                                       node.feedback)
-            prompts = {'prompt': prompt, 'prompt_ctx': prompt_ctx, 'context': context}
-            outs = prover.generate(prompt_ctx if compress else prompt, n=max(1, n // len(nodes)),
-                                   max_new_tokens=max_new_tokens, tool=run_sympy, context=context if compress else None,
+            prompt = build_prompt(prover.tok, head + decl(node.name, node.binders, node.typ, 'sorry'),
+                                  helpers + library.retrieve(f'{node.binders} : {node.typ}'), node.feedback)
+            prompts = {'prompt': prompt}
+            outs = prover.generate(prompt, n=max(1, n // len(nodes)), max_new_tokens=max_new_tokens, tool=run_sympy,
                                    avoid=torch.cat(node.thoughts)[-256:] if node.thoughts else None)
             node.thoughts += [o['thoughts'] for o in outs if len(o['thoughts'])]
             outs_all += outs
@@ -193,8 +189,6 @@ def prove(statement, prover, library, rounds=4, n=4, beam=2, max_new_tokens=1024
 def model_arguments(ap):
     """Options shared with train_bridge.py."""
     ap.add_argument('--model', default=MODEL_ID)
-    ap.add_argument('--loop', type=int, nargs=3, metavar=('START', 'END', 'PASSES'),
-                    help='looped transformer: run decoder layers [START, END) PASSES times with shared weights')
 
 
 def main():
@@ -206,14 +200,11 @@ def main():
     ap.add_argument('--beam', type=int, default=2, help='goals expanded per round')
     ap.add_argument('--entropy-threshold', type=float, help='latent trigger in nats (default: the adapter\'s calibrated value, else 2.2); 1e9 turns it off')
     ap.add_argument('--latent-noise', type=float, default=0.1, help='latent exploration noise (relative std)')
-    ap.add_argument('--compress-context', action='store_true',
-                    help='feed lemmas and feedback as compressed vectors (needs an adapter trained with context)')
     args = ap.parse_args()
-    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, loop=args.loop,
+    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter,
                                                 entropy_threshold=args.entropy_threshold,
                                                 latent_noise=args.latent_noise)
-    proof = prove(args.statement, prover, LemmaLibrary(), rounds=args.rounds, beam=args.beam,
-                  compress=args.compress_context)
+    proof = prove(args.statement, prover, LemmaLibrary(), rounds=args.rounds, beam=args.beam)
     print(proof or 'no proof found')
     print(f'peak VRAM allocated {torch.cuda.max_memory_allocated() / 1e9:.2f} GB, '
           f'reserved {torch.cuda.max_memory_reserved() / 1e9:.2f} GB')

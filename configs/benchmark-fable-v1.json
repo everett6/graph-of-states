@@ -4,11 +4,9 @@
   "seed": 17,
   "steps": 400,
   "sequence_length": 1024,
-  "width": 128,
   "learning_rate": 0.0002,
   "eval_per_kind": 10,
   "max_new_tokens": 512,
-  "profile_new_tokens": 4,
   "logit_chunk": 4,
   "depths": [
     4
@@ -19,9 +17,6 @@
     "data/train/fable-5.1-v1-1200.jsonl"
   ],
   "near_duplicate_threshold": 0.8,
-  "measure_eviction_quality": false,
-  "cache_quality_tokens": 16,
-  "ablations": [],
   "lora_targets": "all-linear",
   "lora_rank": 8,
   "lora_learning_rate": 0.0002,
@@ -48,25 +43,6 @@
       "name": "lora-all-linear-d4",
       "worker": "lora",
       "depth": 4
-    },
-    {
-      "name": "mlp-d4",
-      "worker": "mlp",
-      "depth": 4
-    },
-    {
-      "name": "gos-d4",
-      "worker": "gos",
-      "depth": 4
-    },
-    {
-      "name": "gos-deep-supervision-d4",
-      "worker": "gos",
-      "depth": 4,
-      "enhancements": {
-        "deep_supervision": true,
-        "thermal": false
-      }
     },
     {
       "name": "recurrent-curriculum-m6",
@@ -111,7 +87,7 @@
     }
   ],
   "heldout_context": 6144,
-  "description": "Fable 5.1-only SFT distillation: train on a seeded uniform sample of 1,200 supervised token windows from the already Gemma-tokenized Fable full split. Training excludes built-in synthetic controls; they remain only for pipeline scoring. Compare frozen Gemma, all-linear LoRA, matched MLP, GoS depth 4, deep-supervised GoS, recurrent curriculum at 1/6 passes, and a matched block-LoRA control. Evaluate with Gemma thinking enabled on held-out post-cutoff AIME/HMMT/LiveCodeBench plus MATH-500. Fable windows were split by source conversation before windowing; held-out prompt overlap is audited by the harness.",
+  "description": "Fable 5.1-only SFT distillation: train on a seeded uniform sample of 1,200 supervised token windows from the already Gemma-tokenized Fable full split. Training excludes built-in synthetic controls; they remain only for pipeline scoring. Compare frozen Gemma, all-linear LoRA, recurrent curriculum at 1/6 passes, and a matched block-LoRA control. Evaluate with Gemma thinking enabled on held-out post-cutoff AIME/HMMT/LiveCodeBench plus MATH-500. Fable windows were split by source conversation before windowing; held-out prompt overlap is audited by the harness.",
   "base_variants": [
     "frozen"
   ],

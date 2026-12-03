@@ -78,12 +78,9 @@ With `agent_max_tools > 0`, GRPO rollouts use the same `<run>` protocol: generat
 code runs in the sandbox, and the result is spliced in as a user turn rendered by the model's own chat
 template. Those tool-result tokens get `env_mask` 0, so TRL leaves them out of the policy loss; the model is
 trained only on tokens it produced. Rewards grade `agent_final` (the last assistant turn), so text printed
-by a program cannot be graded as the answer. Configs: `configs/gemma5070-grpo-agent.json` (MATH + LCB train,
-3 runs, 2,048 completion tokens) and its random-reward control. Plain verified GRPO (no tools) is
-`gemma5070-grpo-verified{,-random-control,-format-control}.json` over MATH, LCB and Lean Workbook.
+by a program cannot be graded as the answer.
 
-Limits: these configs train the GoS head through `train_unified.py`; RL for the recurrent block is not
-wired yet (it trains only through `benchmark_gos.py` SFT). Rollouts are sequential and unbatched, so a
+Limits: rollouts are sequential and unbatched, so a
 step with 4 generations and tool calls takes minutes on the 5070.
 
 ## Planned runs (after the frozen headroom pass)
@@ -92,5 +89,5 @@ step with 4 generations and tool calls takes minutes on the 5070.
 2. Frozen baselines: best-of-N (thinking off/on) and the agent loop on the held-out set.
 3. Agent trajectories on training tasks (frozen model, verified successes only): 587 LCB problems with hidden
    tests, 400 MATH problems, 300 Lean Workbook statements (`scripts/gpu_queue_lean.sh`).
-4. Comparison on MATH SFT (+ agent transcripts): frozen, all-linear LoRA, MLP, GoS d1/d4, GoS deep supervision,
+4. Comparison on MATH SFT (+ agent transcripts): frozen, all-linear LoRA,
    block LoRA p1, recurrent p4 (evaluated at 1 and 4 passes), each single-shot and in the agent loop.

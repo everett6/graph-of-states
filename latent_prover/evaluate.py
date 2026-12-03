@@ -32,7 +32,7 @@ def run():
     out = Path(args.out)
     done = {json.loads(line)['id'] for line in out.read_text().splitlines()} if out.exists() else set()
     rows = [json.loads(line) for line in open(args.data)][:args.limit]
-    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, loop=args.loop,
+    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter,
                                                 entropy_threshold=args.entropy_threshold, latent_noise=args.latent_noise)
     sigs = mathlib_signatures()
     for row in rows:

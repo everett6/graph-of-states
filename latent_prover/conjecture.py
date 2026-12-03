@@ -189,7 +189,7 @@ def run():
             continue
         pool.append(f'theorem {name} {" ".join(binders.split())} : {" ".join(typ.split())}')
     seen = {state_key(*parse_statement(p)[1:]) for p in pool}
-    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, loop=args.loop,
+    prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter,
                                                 entropy_threshold=args.entropy_threshold)
     library, moves, counts = LemmaLibrary(out.with_name(out.stem + '-lemmas.lean'), mathlib_signatures()), Moves(rng), {}
     for rnd in range(args.rounds):
