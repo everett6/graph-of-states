@@ -6,13 +6,18 @@ import os
 os.environ.setdefault('HF_HUB_OFFLINE', '1')
 
 import json  # noqa: E402
+import math  # noqa: E402
+import random  # noqa: E402
 import shutil  # noqa: E402
+import types  # noqa: E402
 
 import huggingface_hub  # noqa: E402
 import pytest  # noqa: E402
 import torch  # noqa: E402
 from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM  # noqa: E402
 
+from ablate import ablate  # noqa: E402
+import conjecture  # noqa: E402
 import latent_model  # noqa: E402
 from latent_model import BOT, CONTEXT_SLOT, EOT, LATENT, HybridLatentProver, attach_loop, load_tokenizer  # noqa: E402
 from library import HERE, LemmaLibrary, signatures  # noqa: E402
@@ -154,6 +159,79 @@ def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
     torch.testing.assert_close(fresh.memory, prover.memory.detach())
     torch.testing.assert_close(fresh.hyper.head_B[0].weight, prover.hyper.head_B[0].weight.detach())
 
+
+
+def test_ablate_scores_the_same_tokens_three_ways(tiny):
+    rows = [{'prompt': 'Prove: ', 'completion': 'theorem t : 1 = 1 := by rfl'}] * 2
+    prover = tiny_prover(tiny.tok, max_latent_episodes=2)
+    loss, diffs, with_blocks = ablate(prover, rows, max_len=32, max_blocks=2)
+    assert with_blocks == 2 and len(diffs['latent + hypernetwork']) == 2 and all(map(math.isfinite, loss.values()))
+    # head_B starts at zero: an untrained hypernetwork writes zero deltas, so it cannot change the loss
+    assert loss['latent, no hypernetwork'] == pytest.approx(loss['latent + hypernetwork'])
+    with torch.no_grad():
+        prover.hyper.head_B[0].weight.normal_()
+    trained, _, _ = ablate(prover, rows, max_len=32, max_blocks=2)
+    assert trained['latent + hypernetwork'] != pytest.approx(trained['latent, no hypernetwork'], abs=1e-6)
+    assert trained['latent off'] == pytest.approx(loss['latent off'])  # it acts only through latent episodes
+    assert 'update' not in vars(prover.hyper)
+
+
+def test_parse_conjecture_reads_the_statement():
+    text = 'Idea:\n```lean4\ntheorem new_one (a b : ℕ) (h : a ≤ b) :\n  a ^ 2 ≤ b ^ 2 := by sorry\n```'
+    assert conjecture.parse_conjecture(text) == ('(a b : ℕ) (h : a ≤ b)', 'a ^ 2 ≤ b ^ 2')
+    assert conjecture.parse_conjecture('no theorem here') is None
+
+
+def test_screen_verdicts_from_lean_messages(monkeypatch):
+    easy = [LeanResult(True, []), LeanResult(False, ['line 2: unknown identifier']),
+            LeanResult(False, ['line 3: linarith failed']), LeanResult(False, ['line 3: exact? could not close', "uses disallowed axioms: ['sorryAx']"]),
+            LeanResult(False, ['line 2: (deterministic) timeout, maximum number of heartbeats'])]
+    refute = [LeanResult(False, [])] * 2 + [LeanResult(False, ['line 3: Found a counter-example!'])] + [LeanResult(False, [])] * 2
+
+    def fake(decls, preamble=''):
+        return [(easy if name.endswith('easy') else refute)[int(name[6:].split('_')[0])] for name, _ in decls]
+    monkeypatch.setattr(conjecture, 'verify_many', fake)
+    assert conjecture.screen([('', 'True')] * 5) == ['trivial', 'ill-formed', 'refuted', 'open', 'open']
+
+
+def test_moves_prefer_changing_success_rates():
+    moves = conjecture.Moves(random.Random(0), window=2)
+    for s in (0, 0, 1, 1):
+        moves.record('combine', s)  # rising
+    for s in (1, 1, 1, 1):
+        moves.record('specialize', s)  # mastered
+    assert moves.weight('combine') == pytest.approx(1.1) and moves.weight('specialize') == pytest.approx(0.1)
+    assert moves.weight('generalize') == 1.0  # untried: still worth exploring
+
+
+def test_remote_picks_the_least_related_memory():
+    pool = ['theorem a (x : ℝ) : x ^ 2 ≥ 0', 'theorem b (x : ℝ) : x ^ 2 + 1 > 0', 'theorem c (n : ℕ) : n ∣ n * 3']
+    assert conjecture.remote(pool[0], pool, random.Random(0), k=2) == pool[2]
+
+
+def test_conjecture_round_screens_proves_and_remembers(monkeypatch):
+    class FakeProver:
+        tok = types.SimpleNamespace(chat_template=None)
+
+        def generate(self, prompt, n, **kw):
+            assert 'theorem s1' in prompt and 'theorem s2' in prompt
+            return [{'clean': f'```lean4\ntheorem c (n : ℕ) : n + {k} ≥ {k} := by sorry\n```'} for k in (1, 1, 2)] + [
+                {'clean': 'nonsense'}]
+    monkeypatch.setattr(conjecture, 'screen', lambda cands, opens: ['open', 'trivial'][:len(cands)])
+    monkeypatch.setattr(conjecture.main, 'prove', lambda statement, *a, **kw: f'{statement} := by omega')
+    pool, seen, moves = ['theorem s1 (x : ℕ) : x ≤ x + 1', 'theorem s2 (y : ℤ) : y * y ≥ 0'], set(), conjecture.Moves(random.Random(0))
+    records = conjecture.conjecture_round(FakeProver(), pool, seen, None, moves, random.Random(0), log=lambda *_: None)
+    assert [r['verdict'] for r in records] == ['proved', 'duplicate', 'trivial', 'unparsed']
+    assert pool[-1].startswith('theorem conj_') and len(pool) == 3 and len(seen) == 2
+    assert sum(map(len, moves.history.values())) == 4
+
+
+@pytest.mark.skipif(not (LEAN_PROJECT / 'lake-manifest.json').exists(), reason='no Lean project')
+def test_lean_screen_on_mathlib():
+    """Real Lean: a trivial, an ill-formed, a false (plausible finds n = 2) and an open statement."""
+    cands = [('(n : ℕ)', 'n + 0 = n'), ('(n : ℕ)', 'n + = 2'), ('(n : ℕ) (h : 2 ≤ n)', 'n ^ 2 < 2 ^ n'),
+             ('(n : ℕ) (h : 5 ≤ n)', 'n ^ 2 < 2 ^ n')]
+    assert conjecture.screen(cands, 'open BigOperators Real Nat Topology Rat') == ['trivial', 'ill-formed', 'refuted', 'open']
 
 def latent_blocks(ids, prover):
     """Lengths of every <bot> L..L <eot> block in an id list."""

@@ -75,9 +75,9 @@ def think(prover, cache):
     return prover.step(prover.embed(eot), cache)[1]
 
 
-def latent_loss(prover, prompt_embeds, comp, cuts):
+def latent_loss(prover, prompt_embeds, comp, cuts, backward=True):
     """Mean CE over completion tokens with a latent block inserted before each cut. Backpropagates window
-    by window (see the module docstring) and returns the loss value."""
+    by window (see the module docstring) and returns the loss value; backward=False only scores (ablate.py)."""
     cache, total, n = DynamicCache(), 0.0, comp.shape[1]
     with torch.set_grad_enabled(prompt_embeds.requires_grad):
         _, pending = prover.step(prompt_embeds, cache)  # predicts comp[0]
@@ -88,7 +88,8 @@ def latent_loss(prover, prompt_embeds, comp, cuts):
         _, logits = prover.step(prover.embed(comp[:, start:end]), cache, all_logits=True)
         pred = torch.cat([pending, logits[:, :-1]], 1)  # predictions of comp[start:end]
         loss = torch.nn.functional.cross_entropy(pred[0].float(), comp[0, start:end], reduction='sum') / n
-        loss.backward()
+        if backward:
+            loss.backward()
         total += loss.item()
         for layer in cache.layers:
             layer.keys, layer.values = layer.keys.detach(), layer.values.detach()

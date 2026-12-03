@@ -18,6 +18,8 @@ of earlier failed attempts (novelty search).
 | `library.py` | BM25 over Mathlib theorem signatures + `discovered_lemmas.lean`; top 10 go into the prompt |
 | `main.py` | Search loop: pick goals → retrieve → candidates → finite check → Lean → grow the graph, save lemmas, feed errors back |
 | `evaluate.py` | Pass rate on a Lean task file (e.g. `../data/lean/minif2f-test.jsonl`), fresh lemma library per problem, resumable; verified proofs become training traces |
+| `conjecture.py` | The prover poses its own theorems from two remembered ones, Lean screens them (ill-formed, trivial or already in Mathlib, refuted, duplicate), survivors go to the search; proofs become lemmas, seeds and traces |
+| `ablate.py` | Held-out loss with latent off, latent without the hypernetwork, and both on (same weights, same tokens): do they help? |
 | `train_bridge.py` | QLoRA (PEFT): trains the bridge, the hypernetwork, `<bot>/<eot>`, the context compressor, the loop's gate/injection and rank-16 LoRA, with TBPTT every 2 latent steps |
 | `test_prover.py` | Dry-run tests (CPU tiny model, Lean, GPU) |
 
@@ -108,7 +110,20 @@ The proofs it verifies are the model's own, which is the safest training data: S
 can teach the model that style instead. Training on them and evaluating again is one round of expert
 iteration, the loop that improved DeepSeek-Prover and Goedel-Prover. Collect the traces on training problems
 (`../data/train/lean/lean-workbook-v1.jsonl`, already screened against miniF2F), never on the benchmark you
-report. `pipeline.sh` runs one round: collect, train, then miniF2F-test with and without the adapter.
+report. `pipeline.sh` runs one round: collect, hold out every fifth problem's proofs, train, run the
+held-out ablation, let the trained prover pose and prove conjectures, then miniF2F-test with and without the
+adapter. The comparison with and without the adapter cannot tell latent reasoning apart from plain fine-tuning
+(the adapter also holds rank-16 LoRA), so `ablate.py` is the test of whether the latent parts work:
+
+```bash
+python ablate.py --adapter runs/ckpt-lw --data runs/lw-heldout.jsonl
+```
+
+New theorems instead of known ones (seeds must be training problems: proofs of conjectures become training data):
+
+```bash
+python conjecture.py --seeds ../data/train/lean/lean-workbook-v1.jsonl --out conjectures.jsonl --rounds 20
+```
 `data/` is not in git: `../scripts/build_lean_tasks.py` builds the miniF2F file and
 `../scripts/build_lean_train.py` the Lean Workbook one.
 
@@ -216,6 +231,25 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
   hypotheses first, and skips truncated ℕ subtraction, integer division and `x/0`. Anything else is `None` and
   Lean decides.
 
+- **Conjectures (`conjecture.py`).** Built on what is known about how people invent new problems. Ideas
+  come from the brain's default network generating freely while the executive network evaluates
+  ([Beaty et al. 2016](https://sites.harvard.edu/schacter-memory/files/2022/08/1-s2.0-s1364661315002545-main.pdf)): the model samples statements at
+  temperature 1 and Lean is the strict judge. Imagining something new recombines details of separate memories
+  ([Schacter & Addis 2007](https://pmc.ncbi.nlm.nih.gov/articles/PMC2429996)): each prompt pairs a seed with the
+  least related of four theorems drawn from memory, the seed pool plus every conjecture proved so far (outputs
+  must be usable as inputs, the lesson of Lenat's AM). Each prompt names one of Pólya's moves: generalize,
+  specialize, combine, find an analogue, strengthen. People choose tasks whose success rate is changing, not
+  mastered or hopeless ones ([Ten et al. 2021](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8514490/)), so a move
+  is sampled in proportion to the recent change in how often it yields a conjecture the prover then proves
+  (learning progress, as in Oudeyer's goal-exploration agents and the "hard but provable" target of
+  [Minimo](https://arxiv.org/abs/2407.00695)). Lean screens every candidate in one run: it must elaborate; a
+  cheap tactic or `exact?` proving it means trivial or already in Mathlib (the
+  [LeanConjecturer](https://arxiv.org/abs/2506.22005) novelty test); `plausible` finding a counterexample
+  refutes it; a repeat of an earlier statement is dropped. Survivors go to the graph search, and proofs become
+  discovered lemmas, seeds and training traces, the conjecture-and-prove loop of
+  [STP](https://arxiv.org/abs/2502.00212). "Novel" means new to Mathlib and to this run; nothing checks that a
+  conjecture matters.
+
 ## Known limits
 
 - None of the new parts is trained yet. The hypernetwork, loop and compressor start as no-ops or near no-ops (the
@@ -234,6 +268,10 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
 - The prompt is fixed context in training (no gradient into the prompt positions), except for compressed context.
 - Signature parsing is regex-based. Pattern-matching declarations get truncated signatures, which is fine for retrieval.
 - Without bubblewrap, `<sympy>` code runs with CPU and memory limits only.
+- RAM: the prover process holds about 1.75 GB of ordinary memory, of which the Mathlib signatures and
+  their BM25 index are about 190 MB; the rest is PyTorch and the CUDA runtime, already compiled code. The model
+  weights live on the GPU and Lean is native code, so rewriting Python parts in C++ would save little. The
+  out-of-memory risk on this machine comes from everything else running beside it (swap was full).
 
 ## Research notes (2026-12)
 
