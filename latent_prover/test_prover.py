@@ -1,0 +1,397 @@
+"""Dry-run tests. CPU: a tiny random Llama (near-uniform logits, so entropy ~ ln|V| always triggers).
+Lean: compiles add_comm_test against Mathlib. GPU: real 4-bit prover (PROVER_MODEL, default
+DeepSeek-Prover-V2-7B; skipped unless already downloaded), VRAM peak and an end-to-end proof."""
+import os
+
+os.environ.setdefault('HF_HUB_OFFLINE', '1')
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+
+import huggingface_hub  # noqa: E402
+import pytest  # noqa: E402
+import torch  # noqa: E402
+from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM  # noqa: E402
+
+import latent_model  # noqa: E402
+from latent_model import BOT, CONTEXT_SLOT, EOT, LATENT, HybridLatentProver, attach_loop, load_tokenizer  # noqa: E402
+from library import HERE, LemmaLibrary, signatures  # noqa: E402
+import main  # noqa: E402
+from search import ProofGraph, goal_to_statement  # noqa: E402
+from tools import finite_check, run_sympy  # noqa: E402
+from train_bridge import train  # noqa: E402
+import verifier  # noqa: E402
+from verifier import LEAN_PROJECT, LeanResult, LeanServer, verify_many  # noqa: E402
+
+GPU_MODEL = os.environ.get('PROVER_MODEL', latent_model.MODEL_ID)
+# any cached tokenizer works for the tiny model; prefer the prover's own
+TOKENIZERS = [GPU_MODEL, latent_model.MODEL_ID, 'Goedel-LM/Goedel-Prover-V2-8B', 'Qwen/Qwen2.5-7B']
+
+
+def tiny_model(tok):
+    torch.manual_seed(0)
+    cfg = LlamaConfig(vocab_size=len(tok) + 2, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512)
+    return LlamaForCausalLM(cfg).eval()
+
+
+def tiny_prover(tok, model=None, **kw):
+    kw = {'latent_steps': 3, 'min_latent_steps': 3, **kw}  # fixed-length episodes unless a test says otherwise
+    return HybridLatentProver(model or tiny_model(tok), tok, **kw)
+
+
+@pytest.fixture(scope='module')
+def tiny():
+    for name in TOKENIZERS:
+        try:
+            return tiny_prover(load_tokenizer(name), max_latent_episodes=2)
+        except OSError:
+            continue
+    pytest.skip(f'none of {TOKENIZERS} is cached')
+
+
+def test_high_entropy_triggers_bot_latent_eot(tiny):
+    block = [tiny.bot_id, LATENT, LATENT, LATENT, tiny.eot_id]
+    for out in tiny.generate('theorem t : 1 = 1 := by', n=3, max_new_tokens=20, temperature=0):
+        ids = out['ids']
+        assert ids[:5] == block and ids[6:11] == block  # one discrete token after each <eot>
+        assert ids[5] not in (tiny.bot_id, LATENT) and LATENT not in ids[11:]  # episode cap reached
+        assert out['latent_episodes'] == 2 and min(out['trigger_entropies']) > 2.2
+        assert out['text'].count(BOT) == out['text'].count(EOT) == 2 and BOT not in out['clean']
+    tiny.entropy_threshold = 1e9
+    try:
+        assert all(o['latent_episodes'] == 0 for o in tiny.generate('x', n=2, max_new_tokens=10))
+    finally:
+        tiny.entropy_threshold = 2.2
+
+
+def test_latent_steps_extend_kv_cache_consistently(tiny):
+    """Incremental <bot> + 3 latents + <eot> through the cache == one full pass over the same embeddings."""
+    assert tiny.bridge.gate.abs().max() == 0  # hidden-state branch gated off: the latent is a soft token
+    ids, cache = tiny.tok('lemma x', return_tensors='pt').input_ids, DynamicCache()
+    with torch.no_grad():
+        embeds = [tiny.embed(ids)]
+        h, _ = tiny.step(embeds[0], cache)
+        embeds.append(tiny.embed(torch.tensor([[tiny.bot_id]])))
+        h, logits = tiny.step(embeds[-1], cache)
+        for _ in range(3):
+            embeds.append(tiny.latent(h[:, -1], logits[:, -1])[:, None])
+            soft = torch.softmax(tiny.mask(logits[:, -1]), -1) @ tiny.model.get_input_embeddings().weight
+            h, logits = tiny.step(embeds[-1], cache)
+        embeds.append(tiny.embed(torch.tensor([[tiny.eot_id]])))
+        _, incremental = tiny.step(embeds[-1], cache)
+        _, full = tiny.step(torch.cat(embeds, 1), DynamicCache())
+    assert cache.get_seq_length() == ids.shape[1] + 5
+    torch.testing.assert_close(incremental, full, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(embeds[-2][:, 0], soft)  # untrained latent = probability-weighted embedding
+
+
+@pytest.mark.skipif(not shutil.which('bwrap'), reason='bubblewrap not installed')
+def test_sympy_tag_runs_mid_generation_in_sandbox(tiny, monkeypatch):
+    script = iter(tiny.tok.encode('<sympy>print(2+3)</sympy> ok', add_special_tokens=False)
+                  + [tiny.tok.eos_token_id] * 200)
+    monkeypatch.setattr(latent_model, 'sample', lambda logits, *_: torch.full((logits.shape[0],), next(script)))
+    monkeypatch.setattr(tiny, 'entropy_threshold', 1e9)
+    out = tiny.generate('x', n=1, max_new_tokens=60, tool=run_sympy)[0]
+    assert '</sympy>\n<result>\n5\n</result>\n' in out['clean']
+    assert run_sympy('print(factor(x**2 - 1))') == '(x - 1)*(x + 1)'
+    probe = HERE / 'sandbox_probe.txt'
+    assert 'Read-only file system' in run_sympy(f'open({str(probe)!r}, "w")') and not probe.exists()
+
+
+def test_finite_check_filters_false_conjectures():
+    assert finite_check('(a b : ℕ)', 'a + b = b + a') == (True, None)
+    assert finite_check('(a b : ℕ)', 'a + b = a * b') == (False, {'a': 1, 'b': 1})
+    assert finite_check('(a b : ℕ) (h : a > b)', 'a ≥ b + 1') == (True, None)
+    assert finite_check('(a b : ℕ) (h : a > b)', 'a > b + 1') == (False, {'a': 2, 'b': 1})
+    assert finite_check('(x : ℝ)', 'x / x = 1') == (True, None)
+    assert finite_check('(a b : ℕ)', 'a - b + b = a') == (None, None)  # truncated ℕ subtraction
+    assert finite_check('(f : ℕ → ℕ) (n : ℕ)', 'f n = n') == (None, None)
+
+
+def test_statement_and_proof_parsing():
+    assert main.parse_statement('theorem add_comm_test (a b : Nat) : a + b = b + a := by sorry') == (
+        'add_comm_test', '(a b : Nat)', 'a + b = b + a')
+    completion = ('Plan: commute.\n```lean4\ntheorem add_comm_test (a b : Nat) : a + b = b + a := by\n'
+                  '  have h : a + b = b + a := by\n    omega\n  exact h\n```')
+    tactics = main.extract_tactics(completion, 'add_comm_test')
+    assert tactics == 'have h : a + b = b + a := by\n  omega\nexact h'
+    assert main.subgoals(tactics) == [('h', 'a + b = b + a', 'omega')]
+    assert main.extract_tactics('have h : 1 = 1 := by rfl\nexact h', 'x') == 'have h : 1 = 1 := by rfl\nexact h'
+
+
+def test_library_retrieval_and_save(tmp_path):
+    src = ('namespace Nat\ntheorem add_comm (n m : ℕ) : n + m = m + n := by omega\nend Nat\n'
+           '@[simp] theorem mul_one (a : ℕ) : a * 1 = a := by simp\n')
+    assert signatures(src) == ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n', 'theorem mul_one (a : ℕ) : a * 1 = a']
+    lib = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=signatures(src) + ['theorem Set.subset_refl (s : Set α) : s ⊆ s'])
+    assert lib.retrieve('(a b : Nat) : a + b = b + a', k=1) == ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n']
+    assert lib.save('Discovered.t', 'theorem Discovered.t (a : ℕ) : a = a := by rfl')
+    assert not lib.save('Discovered.t', 'theorem Discovered.t (a : ℕ) : a = a := by simp')
+    assert 'theorem Discovered.t (a : ℕ) : a = a' in lib.retrieve('a = a')
+
+
+def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
+    """Looped block + compressed context: one step trains LoRA, the bridge, the hypernetwork,
+    <bot>/<eot>, the memory slots and projection, and the loop's gate/injection, and nothing else."""
+    model = tiny_model(tiny.tok)
+    attach_loop(model, 1, 2, passes=2)
+    prover = tiny_prover(tiny.tok, model)
+    rows = [{'prompt': 'Prove: ', 'prompt_ctx': f'Use {CONTEXT_SLOT} to prove: ',
+             'context': ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'], 'completion': 'theorem t : 1 = 1 := by rfl'}]
+    memory = prover.memory.detach().clone()
+    train(prover, rows, tmp_path / 'ckpt', max_len=64, max_blocks=2, compress=True, log=lambda *_: None)
+    trainable = [n for n, p in prover.named_parameters() if p.requires_grad]
+    allowed = ('bridge.', 'hyper.', 'special', 'memory', 'ctx_proj.')
+    assert trainable and all('lora_' in n or '.recurrence.' in n or n.startswith(allowed) for n in trainable)
+    assert any('.recurrence.' in n for n in trainable)
+    assert prover.bridge.gate.abs().sum() > 0 and prover.hyper.head_B[0].weight.abs().sum() > 0  # zero-init outputs learned
+    assert prover.model.get_decoder().recurrence.gate.abs().sum() > 0 and not torch.equal(prover.memory, memory)
+    ckpt = tmp_path / 'ckpt'
+    assert all((ckpt / f).exists() for f in ('latent.pt', 'adapter_config.json', 'recurrence.json', 'recurrence.pt'))
+    fresh = tiny_prover(tiny.tok)
+    fresh.load_latent_state(torch.load(ckpt / 'latent.pt'))
+    torch.testing.assert_close(fresh.memory, prover.memory.detach())
+    torch.testing.assert_close(fresh.hyper.head_B[0].weight, prover.hyper.head_B[0].weight.detach())
+
+
+def latent_blocks(ids, prover):
+    """Lengths of every <bot> L..L <eot> block in an id list."""
+    blocks, k = [], None
+    for t in ids:
+        if t == prover.bot_id:
+            k = 0
+        elif t == LATENT:
+            k += 1
+        elif t == prover.eot_id:
+            blocks.append(k)
+            k = None
+    return blocks
+
+
+def test_latent_length_adapts_between_bounds(tiny):
+    prover = tiny_prover(tiny.tok, latent_steps=5, min_latent_steps=1, max_latent_episodes=3,
+                         halt_motion=1e9, halt_entropy=1e9)  # always "converged": stop at the minimum
+    out = prover.generate('x', n=2, max_new_tokens=30, temperature=0)
+    assert all(latent_blocks(o['ids'], prover) == o['latent_lengths'] == [1, 1, 1] for o in out)
+    prover.halt_motion = 0.0  # never converged: run to the maximum
+    out = prover.generate('x', n=2, max_new_tokens=30, temperature=0)
+    assert all(latent_blocks(o['ids'], prover) == o['latent_lengths'] == [5, 5, 5] for o in out)
+
+
+def test_latent_noise_gives_each_candidate_its_own_trajectory(tiny, monkeypatch):
+    fed, real_step = [], tiny.step
+    monkeypatch.setattr(tiny, 'step', lambda e, cache, all_logits=False: fed.append(e.clone()) or real_step(e, cache, all_logits))
+    for noise in (0.0, 0.5):
+        fed.clear()
+        monkeypatch.setattr(tiny, 'latent_noise', noise)
+        tiny.generate('x', n=2, max_new_tokens=3, temperature=0)  # steps: prompt, <bot>, first latent
+        assert torch.equal(fed[2][0], fed[2][1]) == (noise == 0.0)
+
+
+def test_looped_block_starts_as_base_model_and_caches_every_pass(tiny):
+    model = tiny_model(tiny.tok)
+    prover = tiny_prover(tiny.tok, model)
+    ids = tiny.tok('theorem t : 1 = 1', return_tensors='pt').input_ids
+    with torch.no_grad():
+        _, base = prover.step(prover.embed(ids), DynamicCache(), all_logits=True)
+        loop = attach_loop(model, 1, 2, passes=3)  # layer 1 runs 3 times
+        cache = DynamicCache()
+        _, looped = prover.step(prover.embed(ids), cache, all_logits=True)
+        torch.testing.assert_close(looped, base)  # zero-initialised gate: exactly the base model
+        assert len(cache.layers) == 4 and model.config.num_hidden_layers == 4  # 1 + 1 + 2 extra passes
+        loop.gate.fill_(1.0)
+        _, changed = prover.step(prover.embed(ids), DynamicCache(), all_logits=True)
+    assert not torch.allclose(changed, base)  # the extra passes really run
+    out = prover.generate('x', n=2, max_new_tokens=12, temperature=0)
+    assert all(o['latent_episodes'] for o in out)
+
+
+def test_context_is_compressed_into_vectors(tiny):
+    context = ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n ' * 12, 'short note']
+    n_tokens = [len(tiny.tok(c, add_special_tokens=False).input_ids) for c in context]
+    vectors = tiny.compress(context)
+    chunks = sum(-(-n // tiny.context_chunk) for n in n_tokens)
+    assert vectors.shape == (chunks * len(tiny.memory), 64) and sum(n_tokens) > vectors.shape[0]
+    prompt = f'Lemmas: {CONTEXT_SLOT}\nProve it.'
+    left, right = (len(tiny.tok(t, add_special_tokens=False).input_ids) for t in prompt.split(CONTEXT_SLOT))
+    with torch.no_grad():
+        assert tiny.prompt_embeds(prompt, context).shape[1] == left + vectors.shape[0] + right
+    assert len(tiny.generate(prompt, n=2, max_new_tokens=8, context=context)) == 2
+
+
+def test_hypernetwork_starts_as_base_model_and_rewrites_each_rows_weights(tiny):
+    """Generated weights reach the model only through the zero-initialised B head; a row's thought rewrites
+    that row's weights alone; generation starts and ends on the base weights and thinking changes its output."""
+    prover = tiny_prover(tiny.tok)
+    ids = torch.tensor([[5, 6, 7]] * 2)
+
+    def logits():
+        return prover.step(prover.embed(ids), DynamicCache())[1]
+
+    with torch.no_grad():
+        base = logits()
+        prover.hyper.update(torch.randn(2, 64))
+        assert prover.hyper.weights[0][0].abs().sum() > 0  # A is generated from the thought
+        torch.testing.assert_close(logits(), base)  # B head = 0: still the base model
+        for head in prover.hyper.head_B:
+            torch.nn.init.normal_(head.weight)
+        prover.hyper.reset(2)
+        prover.hyper.update(torch.randn(1, 64), [1])  # only row 1 thinks
+        moved = logits()
+    torch.testing.assert_close(moved[0], base[0])
+    assert not torch.allclose(moved[1], base[1])
+    rewritten = prover.generate('x', n=1, max_new_tokens=12, temperature=0)[0]
+    assert prover.hyper.weights is None and rewritten['latent_episodes'] == 2
+    for head in prover.hyper.head_B:
+        torch.nn.init.zeros_(head.weight)
+    assert prover.generate('x', n=1, max_new_tokens=12, temperature=0)[0]['ids'] != rewritten['ids']
+
+
+def crowding(thoughts, avoid):
+    """Mean similarity of each thought to its 4 nearest earlier thoughts, after removing their mean."""
+    unit, centre = torch.nn.functional.normalize, avoid.mean(0)
+    return (unit(thoughts - centre, dim=-1) @ unit(avoid - centre, dim=-1).T).topk(4, -1).values.mean().item()
+
+
+def test_novelty_search_steers_latents_away_from_earlier_thoughts(tiny, monkeypatch):
+    monkeypatch.setattr(tiny, 'latent_noise', 0.1)
+    torch.manual_seed(0)
+    z = 4 * torch.ones(128, 64) + torch.randn(128, 64)  # one dominant direction: raw cosine ~0.94, as on DeepSeek
+    avoid = z + 0.3 * torch.randn_like(z)  # earlier thoughts close to the current ones
+    assert crowding(tiny.explore(z, avoid), avoid) < crowding(tiny.explore(z), avoid) - 0.03  # 0.446 -> 0.404
+    for out in tiny.generate('x', n=2, max_new_tokens=12, avoid=torch.randn(5, 64)):
+        assert out['thoughts'].shape == (out['ids'].count(LATENT), 64)
+
+
+def test_goal_states_become_statements():
+    assert goal_to_statement('a b : ℕ\nh : a < b\n⊢ a + 1 ≤ b') == ('(a b : ℕ) (h : a < b)', 'a + 1 ≤ b')
+    assert goal_to_statement('case succ\nn : ℕ\nih✝ : n = n\n⊢ n + 1 = n + 1') == (
+        '(n : ℕ) (ih_x : n = n)', 'n + 1 = n + 1')
+    assert goal_to_statement('α : Type\ninst✝¹ : Group α\nx : α\n⊢ x * 1 = x') == (
+        '(α : Type) [Group α] (x : α)', 'x * 1 = x')
+    assert goal_to_statement('h : a +\n    b = c\n⊢ c = a + b') == ('(h : a + b = c)', 'c = a + b')
+    assert goal_to_statement('⊢ ?m.5 = 1') is None and goal_to_statement('x : ℕ := 3\n⊢ x = 3') is None
+
+
+def test_graph_prefers_novel_states_and_revisits_parents():
+    graph = ProofGraph('t', '(a : ℕ)', 'a = a')
+    graph.root.visits = 1
+    child = graph.add('t_1', '(a : ℕ)', 'a + 0 = a', parent=graph.root)
+    other = graph.add('t_2', '(a : ℕ)', 'a * 1 = a', parent=graph.root)
+    assert graph.select(1) == [child] and graph.add('x', '(a :  ℕ)', 'a * 1  = a', parent=child) is other
+    assert other.reached == 2 and graph.select(1) == [child]  # reached twice: less novel
+    child.proved = True
+    assert graph.select(1) == [graph.root]  # half its children proved: worth another attempt
+    assert graph.novel(graph.root, 'simp') and not graph.novel(graph.root, ' simp ')
+
+
+def test_graph_search_proves_through_a_stuck_state(tiny, tmp_path, monkeypatch):
+    """Round 1 gets stuck at `b + a = a + b`; round 2 proves that state (the repeated root attempt is not
+    re-verified); round 3 proves the root with the new lemma."""
+    monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    calls, prompts = [], []
+
+    def generate(prompt, n=1, context=None, **_):
+        name = prompt.split('theorem ', 1)[1].split()[0]
+        prompts.append(prompt)
+        helper = next((w for w in prompt.split() if w.startswith('Discovered.')), None)
+        tactics = 'omega' if name != 'add_comm_test' else f'exact ({helper} a b).symm' if helper else 'exact foo'
+        calls.append(name)
+        return [{'clean': tactics, 'latent_episodes': 0, 'latent_lengths': [], 'thoughts': torch.zeros(0, 64)}] * n
+
+    def verify(decls, preamble=''):
+        assert preamble.startswith('open Nat\n')  # benchmark `open` lines precede every check
+        return [LeanResult(True) if 'omega' in t or 'Discovered.' in t else
+                LeanResult(False, ['line 1: unknown identifier foo'], ['a b : ℕ\n⊢ b + a = a + b']) for _, t in decls]
+
+    monkeypatch.setattr(tiny, 'generate', generate)
+    monkeypatch.setattr(main, 'verify_many', verify)
+    library = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'])
+    log = []
+    proof = main.prove('theorem add_comm_test (a b : ℕ) : a + b = b + a', tiny, library, rounds=4, log=log.append,
+                       opens='open Nat')
+    child = 'add_comm_test_' + calls[1].split('_')[-1]
+    assert all('open Nat\n\ntheorem' in p for p in prompts)
+    assert calls == ['add_comm_test', child, 'add_comm_test', 'add_comm_test']
+    assert 'Openings already tried' in prompts[2] and '- `exact foo`' in prompts[2]  # round 2 is told what failed
+    assert proof == f'theorem Discovered.add_comm_test (a b : ℕ) : a + b = b + a := by\n  exact (Discovered.{child} a b).symm'
+    assert f'Discovered.{child}' in library.source()
+    traces = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
+    assert len(traces) == 2 and all(CONTEXT_SLOT in t['prompt_ctx'] and t['context'] for t in traces)
+
+
+def test_graph_search_returns_root_proved_by_its_own_subgoal(tiny, tmp_path, monkeypatch):
+    """`have h : <the theorem> := by omega; exact h`: the subgoal *is* the root node."""
+    monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    monkeypatch.setattr(tiny, 'generate', lambda prompt, n=1, **_: [
+        {'clean': 'have h : a + b = b + a := by omega\nexact (h : a = a)', 'latent_episodes': 0, 'latent_lengths': [],
+         'thoughts': torch.zeros(0, 64)}] * n)
+    monkeypatch.setattr(main, 'verify_many', lambda decls, preamble='': [
+        LeanResult('exact' not in t, [] if 'exact' not in t else ['line 2: type mismatch']) for _, t in decls])
+    library = LemmaLibrary(tmp_path / 'discovered.lean', mathlib=['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'])
+    proof = main.prove('theorem add_comm_test (a b : ℕ) : a + b = b + a', tiny, library, rounds=2, log=lambda *_: None)
+    assert proof == 'theorem Discovered.add_comm_test (a b : ℕ) : a + b = b + a := by\n  omega'
+    traces = [json.loads(line) for line in (tmp_path / 'traces.jsonl').read_text().splitlines()]
+    assert [t['completion'] for t in traces] == ['```lean4\ntheorem add_comm_test (a b : ℕ) : a + b = b + a := by\n  omega\n```']
+
+
+@pytest.mark.skipif(not (LEAN_PROJECT / 'lake-manifest.json').exists(), reason='no Lean project')
+def test_lean_verifies_add_comm_test():
+    stmt = '(a b : Nat) : a + b = b + a'
+    good, wrong, cheat = verify_many([('add_comm_test', f'theorem add_comm_test {stmt} := by\n  omega'),
+                                      ('wrong', f'theorem wrong {stmt} := by\n  rfl'),
+                                      ('cheat', f'theorem cheat {stmt} := by\n  sorry')])
+    assert good.ok and not good.errors
+    assert not wrong.ok and '⊢ a + b = b + a' in wrong.goals[0]
+    assert not cheat.ok
+    assert verifier.SERVER['off'] or verifier.SERVER['server'] is not None  # the persistent server answered
+
+
+@pytest.mark.skipif(not (LEAN_PROJECT / 'lake-manifest.json').exists(), reason='no Lean project')
+def test_lean_server_maps_body_lines_and_refuses_a_broken_header():
+    server = LeanServer(header='')
+    first = server.check('theorem t : 2 + 2 = 4 := by\n  rfl\n#print axioms t\n', 60)
+    second = server.check('theorem t : 2 + 2 = 5 := by\n  rfl\n#print axioms t\n', 60)  # the edit is seen
+    assert [(line, sev) for line, sev, _ in first] == [(2, 'information')] and 'axioms' in first[0][2]
+    assert (1, 'error') in [(line, sev) for line, sev, _ in second]  # at the failing `rfl`
+    with pytest.raises(RuntimeError, match='header failed'):  # would reject every proof: fall back instead
+        LeanServer(header='import NoSuchModule\n').check('', 60)
+
+
+def downloaded(name):
+    return os.path.isdir(name) or isinstance(huggingface_hub.try_to_load_from_cache(name, 'config.json'), str)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not downloaded(GPU_MODEL), reason=f'needs CUDA and {GPU_MODEL}')
+def test_gpu_vram_and_end_to_end_proof(tmp_path, monkeypatch):
+    """Everything on: looped block (layers 13-16 twice), hypernetwork, latent noise with novelty search, adaptive latent length,
+    one compressed-context generation (untrained slots: mechanics and VRAM only), graph search."""
+    monkeypatch.setattr(main, 'TRACES', tmp_path / 'traces.jsonl')
+    prover = HybridLatentProver.from_pretrained(GPU_MODEL, loop=(13, 17, 2), latent_noise=0.1)
+    torch.cuda.reset_peak_memory_stats()
+    prover.entropy_threshold = 0.0  # force the latent loop on the real model
+    forced = prover.generate('theorem t (n : Nat) : n + 0 = n := by', n=4, max_new_tokens=32)
+    assert all(o['latent_episodes'] > 0 for o in forced)
+    avoid = torch.cat([o['thoughts'] for o in forced])  # novelty search: the next attempt avoids these thoughts
+    torch.manual_seed(1)
+    plain = prover.generate('theorem t (n : Nat) : n + 0 = n := by', n=4, max_new_tokens=32)
+    torch.manual_seed(1)
+    novel = prover.generate('theorem t (n : Nat) : n + 0 = n := by', n=4, max_new_tokens=32, avoid=avoid)
+    plain, novel = (crowding(torch.cat([o['thoughts'] for o in outs]), avoid) for outs in (plain, novel))
+    prover.entropy_threshold = 2.2
+    library = LemmaLibrary(tmp_path / 'discovered.lean')
+    statement = 'theorem add_comm_test (a b : Nat) : a + b = b + a'
+    prompt, prompt_ctx, context = main.build_prompt(prover.tok, statement, library.retrieve('(a b : Nat) : a + b = b + a'), '')
+    with torch.no_grad():
+        full, compressed = len(prover.tok(prompt).input_ids), prover.prompt_embeds(prompt_ctx, context).shape[1]
+    assert compressed < full and len(prover.generate(prompt_ctx, n=4, max_new_tokens=64, context=context)) == 4
+    log = []
+    proof = main.prove(statement, prover, library, rounds=3, log=log.append)
+    peak_alloc, peak_reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
+    print(f'\n{GPU_MODEL}: forced latent lengths {[o["latent_lengths"] for o in forced]}; similarity to earlier '
+          f'thoughts {plain:.4f} plain vs {novel:.4f} with novelty search; prompt {full} tokens -> '
+          f'{compressed} positions compressed\n' + '\n'.join(log) + f'\nproof:\n{proof}\n'
+          f'peak VRAM allocated {peak_alloc / 1e9:.2f} GB, reserved {peak_reserved / 1e9:.2f} GB')
+    assert proof is not None and novel < plain
+    assert peak_reserved < 10e9

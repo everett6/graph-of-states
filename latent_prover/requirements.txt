@@ -1,0 +1,15 @@
+# Tested with Python 3.14, torch 2.10 + CUDA 12.8 (RTX 50-series GPUs need the cu128 wheels).
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.10.0
+transformers==5.17.0
+accelerate==1.15.0
+bitsandbytes==0.50.2
+peft==0.20.0
+sympy==1.14.0
+scikit-learn==1.9.1
+numpy>=2.0
+pytest>=8
+
+# Optional, auto-detected:
+#   flash-attn   -> attn_implementation="flash_attention_2" (otherwise PyTorch SDPA is used)
+#                   pip install flash-attn --no-build-isolation
