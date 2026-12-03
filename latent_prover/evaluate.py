@@ -25,7 +25,7 @@ def run():
     main.model_arguments(ap)
     ap.add_argument('--adapter')
     ap.add_argument('--rounds', type=int, default=2)
-    ap.add_argument('--entropy-threshold', type=float, default=2.2, help='1e9 turns latent thinking off')
+    ap.add_argument('--entropy-threshold', type=float, help='latent trigger in nats (default: the adapter\'s calibrated value, else 2.2); 1e9 turns it off')
     ap.add_argument('--latent-noise', type=float, default=0.1)
     args = ap.parse_args()
     main.TRACES = Path(args.traces)

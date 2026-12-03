@@ -259,6 +259,12 @@ PROVER_MODEL=Goedel-LM/Goedel-Prover-V2-8B pytest -q -s test_prover.py -k gpu
   `mul_comm`, both samples with latent thinking on contained stray words or looped tactics, and both samples with
   it off were clean. That held for the soft-token bridge as well. Use `--entropy-threshold 1e9` until an adapter
   is trained. Even then, claim a benefit only from a held-out comparison (pass@k with each part on vs. off).
+- The trigger level is calibrated, not fixed. On its own proofs DeepSeek is rarely unsure: with the old fixed
+  2.2 nats, 45 of 46 training steps got no latent block, so only LoRA learned and latent episodes would almost
+  never fire. `train_bridge.py` now sets the threshold to the 98th percentile of next-token entropy on the
+  training proofs (about 2-4 blocks per proof) and saves it with the adapter; every script uses it unless
+  `--entropy-threshold` is given. Training length is 768 tokens (all collected proofs fit whole; prompts are
+  trimmed in the middle), which keeps a step under the ~10.5 GB the desktop leaves free.
 - Goal states are restated from Lean's pretty-printer, which does not always re-parse (coercions, implicit
   arguments). Such nodes fail in Lean and are dropped after 3 visits.
 - transformers 5 loads DeepSeek-Prover-V2's tokenizer as a SentencePiece-style tokenizer that drops newlines.

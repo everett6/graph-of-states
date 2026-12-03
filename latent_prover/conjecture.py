@@ -171,7 +171,7 @@ def run():
     ap.add_argument('--n', type=int, default=4)
     ap.add_argument('--pool', type=int, default=500, help='seed theorems sampled into memory')
     ap.add_argument('--proof-rounds', type=int, default=2)
-    ap.add_argument('--entropy-threshold', type=float, default=2.2, help='1e9 turns latent thinking off')
+    ap.add_argument('--entropy-threshold', type=float, help='latent trigger in nats (default: the adapter\'s calibrated value, else 2.2); 1e9 turns it off')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
     if 'minif2f' in args.seeds.lower():

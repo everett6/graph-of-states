@@ -17,7 +17,7 @@ from train_bridge import cut_points, encode, latent_loss
 ARMS = ('latent off', 'latent, no hypernetwork', 'latent + hypernetwork')
 
 
-def ablate(prover, rows, max_len=1024, max_blocks=4):
+def ablate(prover, rows, max_len=768, max_blocks=4):
     """{arm: per-token loss}, {arm: per-proof loss differences vs latent off}, proofs with latent blocks."""
     sums, diffs, with_blocks, tokens = dict.fromkeys(ARMS, 0.0), {a: [] for a in ARMS[1:]}, 0, 0
     try:
@@ -47,9 +47,9 @@ def main():
     ap.add_argument('--data', required=True, help='held-out traces JSONL ({"prompt", "completion"})')
     model_arguments(ap)
     ap.add_argument('--adapter', required=True, help='train_bridge.py output directory')
-    ap.add_argument('--entropy-threshold', type=float, default=2.2, help='where latent blocks go')
+    ap.add_argument('--entropy-threshold', type=float, help='where latent blocks go (default: the adapter\'s)')
     ap.add_argument('--limit', type=int, default=200)
-    ap.add_argument('--max-len', type=int, default=1024)
+    ap.add_argument('--max-len', type=int, default=768)
     args = ap.parse_args()
     rows = [json.loads(line) for line in open(args.data) if line.strip()][:args.limit]
     prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, loop=args.loop,

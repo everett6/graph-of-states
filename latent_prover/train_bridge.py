@@ -45,13 +45,17 @@ def encode(prover, row, max_len, compress=False):
     return embeds, torch.tensor([c], device=dev)
 
 
-def cut_points(prover, prompt_embeds, comp, max_blocks):
-    """Completion indices t >= 1 whose prediction is high-entropy, highest first (at most max_blocks)."""
+def completion_entropy(prover, prompt_embeds, comp):
+    """Masked next-token entropy at each completion position (entry t is the prediction of comp[t])."""
     with torch.no_grad():
         h, _ = prover.step(torch.cat([prompt_embeds, prover.embed(comp)], 1), DynamicCache(), all_logits=True)
         n = prompt_embeds.shape[1]
-        logits = prover.model.get_output_embeddings()(h[:, n - 1:-1])  # logits[t] predicts comp[t]
-        ent = prover.entropy(prover.mask(logits[0]))
+        return prover.entropy(prover.mask(prover.model.get_output_embeddings()(h[:, n - 1:-1])[0]))
+
+
+def cut_points(prover, prompt_embeds, comp, max_blocks):
+    """Completion indices t >= 1 whose prediction is high-entropy, highest first (at most max_blocks)."""
+    ent = completion_entropy(prover, prompt_embeds, comp)
     cands = [(e, t) for t, e in enumerate(ent.tolist()) if t >= 1 and e > prover.entropy_threshold]
     return sorted(t for _, t in sorted(cands, reverse=True)[:max_blocks])
 
@@ -98,7 +102,13 @@ def latent_loss(prover, prompt_embeds, comp, cuts, backward=True):
     return total
 
 
-def train(prover, rows, out, epochs=1, lr=2e-4, max_len=1024, max_blocks=4, compress=False, log=print):
+def train(prover, rows, out, epochs=1, lr=2e-4, max_len=768, max_blocks=4, compress=False, trigger_quantile=0.98,
+          log=print):
+    # The latent trigger is set from the data and saved with the adapter: the model is rarely unsure on its own
+    # proofs, and a fixed 2.2 nats put a latent block in 1 of 46 training steps (latent parts barely trained).
+    ents = torch.cat([completion_entropy(prover, *encode(prover, row, max_len, compress))[1:].float() for row in rows])
+    prover.entropy_threshold = torch.quantile(ents, trigger_quantile).item()
+    log(f'entropy threshold {prover.entropy_threshold:.3f} nats (quantile {trigger_quantile} of {len(ents)} tokens)')
     prover.model = get_peft_model(prover.model, LoraConfig(
         r=16, lora_alpha=32, lora_dropout=0.0, task_type='CAUSAL_LM',
         target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']))
@@ -135,7 +145,7 @@ def main():
     ap.add_argument('--out', default='bridge_ckpt')
     ap.add_argument('--epochs', type=int, default=1)
     ap.add_argument('--lr', type=float, default=2e-4)
-    ap.add_argument('--max-len', type=int, default=1024)
+    ap.add_argument('--max-len', type=int, default=768)
     ap.add_argument('--compress-context', action='store_true', help='train with context compressed into vectors')
     args = ap.parse_args()
     rows = [json.loads(line) for line in open(args.data) if line.strip()]

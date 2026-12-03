@@ -145,7 +145,7 @@ def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
     rows = [{'prompt': 'Prove: ', 'prompt_ctx': f'Use {CONTEXT_SLOT} to prove: ',
              'context': ['theorem Nat.add_comm (n m : ℕ) : n + m = m + n'], 'completion': 'theorem t : 1 = 1 := by rfl'}]
     memory = prover.memory.detach().clone()
-    train(prover, rows, tmp_path / 'ckpt', max_len=64, max_blocks=2, compress=True, log=lambda *_: None)
+    train(prover, rows, tmp_path / 'ckpt', max_len=64, max_blocks=2, compress=True, trigger_quantile=0.0, log=lambda *_: None)
     trainable = [n for n, p in prover.named_parameters() if p.requires_grad]
     allowed = ('bridge.', 'hyper.', 'special', 'memory', 'ctx_proj.')
     assert trainable and all('lora_' in n or '.recurrence.' in n or n.startswith(allowed) for n in trainable)
@@ -157,6 +157,7 @@ def test_train_step_updates_only_the_added_parts(tiny, tmp_path):
     fresh = tiny_prover(tiny.tok)
     fresh.load_latent_state(torch.load(ckpt / 'latent.pt'))
     torch.testing.assert_close(fresh.memory, prover.memory.detach())
+    assert fresh.entropy_threshold == prover.entropy_threshold != 2.2  # calibrated trigger travels with the adapter
     torch.testing.assert_close(fresh.hyper.head_B[0].weight, prover.hyper.head_B[0].weight.detach())
 
 

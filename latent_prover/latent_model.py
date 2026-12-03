@@ -191,7 +191,9 @@ class HybridLatentProver(nn.Module):
     def from_pretrained(cls, name=MODEL_ID, adapter=None, loop=None, **kw):
         """4-bit NF4 weights, bf16 compute, FlashAttention-2 when installed (else SDPA). `adapter` is a
         train_bridge.py output dir (LoRA, latent.pt, optional recurrence.*). `loop=(start, end, passes)`
-        attaches a looped block (see attach_loop); a saved loop is restored with `passes` overridable."""
+        attaches a looped block (see attach_loop); a saved loop is restored with `passes` overridable.
+        entropy_threshold=None (or absent) uses the adapter's calibrated threshold, else the default."""
+        threshold = kw.pop('entropy_threshold', None)
         attn = 'flash_attention_2' if importlib.util.find_spec('flash_attn') else 'sdpa'
         quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
                                    bnb_4bit_compute_dtype=torch.bfloat16)
@@ -209,12 +211,15 @@ class HybridLatentProver(nn.Module):
             from peft import PeftModel
             prover.model = PeftModel.from_pretrained(prover.model, adapter).eval()
             prover.load_latent_state(saved)
+        if threshold is not None:
+            prover.entropy_threshold = threshold
         return prover
 
     def latent_state(self):
         """Everything trainable outside the LM: saved as latent.pt by train_bridge.py."""
         return {'special': self.special.data, 'memory': self.memory.data, 'bridge': self.bridge.state_dict(),
-                'ctx_proj': self.ctx_proj.state_dict(), 'hyper': self.hyper.state_dict()}
+                'ctx_proj': self.ctx_proj.state_dict(), 'hyper': self.hyper.state_dict(),
+                'entropy_threshold': self.entropy_threshold}
 
     def load_latent_state(self, state):
         self.special.data.copy_(state['special'])
@@ -222,6 +227,7 @@ class HybridLatentProver(nn.Module):
         self.bridge.load_state_dict(state['bridge'])
         self.ctx_proj.load_state_dict(state['ctx_proj'])
         self.hyper.load_state_dict(state['hyper'])
+        self.entropy_threshold = float(state.get('entropy_threshold', self.entropy_threshold))
 
     # ---- primitives shared by generation and training -------------------------------------------
     def embed(self, ids):

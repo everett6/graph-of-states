@@ -204,7 +204,7 @@ def main():
     ap.add_argument('--adapter', help='train_bridge.py output directory')
     ap.add_argument('--rounds', type=int, default=4)
     ap.add_argument('--beam', type=int, default=2, help='goals expanded per round')
-    ap.add_argument('--entropy-threshold', type=float, default=2.2)
+    ap.add_argument('--entropy-threshold', type=float, help='latent trigger in nats (default: the adapter\'s calibrated value, else 2.2); 1e9 turns it off')
     ap.add_argument('--latent-noise', type=float, default=0.1, help='latent exploration noise (relative std)')
     ap.add_argument('--compress-context', action='store_true',
                     help='feed lemmas and feedback as compressed vectors (needs an adapter trained with context)')
