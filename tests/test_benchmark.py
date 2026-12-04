@@ -1,0 +1,133 @@
+import copy
+import pytest
+import torch
+from tiny_models import tiny_base
+from experiment_support import seed_all,save_checkpoint,load_checkpoint
+from verified_rewards import verify
+from split_audit import grouped_split
+
+
+def test_rewards_correct_and_adversarial():
+    assert verify(r'\boxed{1/2}',{'kind':'math','expected':'0.5'}).correct
+    for text in ('True','__import__("os").system("echo bad")','2**100000','NaN'):
+        assert not verify(text,{'kind':'math','expected':'1'}).correct
+    task={'kind':'structured','expected':{'a':True}}
+    assert verify('{"a":true}',task).correct
+    assert not verify('{"a":1}',task).correct
+    assert not verify('{"a":true,"a":true}',task).correct
+    code={'kind':'coding','verifier':'restricted_python','cases':[{'args':[3],'expected':7}]}
+    assert verify('def solve(x):\n return x*2+1',code).correct
+    assert not verify('import os\ndef solve(x):\n return 7',code).correct
+    assert not verify('def solve(x):\n return x*2',code).correct
+    assert not verify('def solve(x):\n return 1',code|{'cases':[{'args':[0],'expected':True}]}).correct
+
+
+def test_split_near_duplicates_and_trace_groups():
+    rows=[{'prompt':'find the value of 1 + 2 and explain every single step carefully today'},
+          {'prompt':'find the value of 1 + 2 and explain every single step carefully tomorrow'},
+          {'prompt':'unrelated prompt','source':'fable','trace_id':'same'},
+          {'prompt':'different window entirely','source':'fable','trace_id':'same'}]
+    result,audit=grouped_split(rows,threshold=.75)
+    assert result[0]['group']==result[1]['group']
+    assert result[2]['group']==result[3]['group']
+    assert audit['cross_split_pairs']==0
+    reverse,_=grouped_split(list(reversed(rows)),threshold=.75)
+    assert [(r['prompt'],r['split']) for r in result]==list(reversed([(r['prompt'],r['split']) for r in reverse]))
+
+
+def test_checkpoint_recovery_exact_next_step(tmp_path):
+    seed_all(17);model=torch.nn.Linear(3,2);optimizer=torch.optim.AdamW(model.parameters(),lr=.01)
+    def step():
+        optimizer.zero_grad();loss=model(torch.randn(2,3)).square().sum();loss.backward();optimizer.step()
+        return loss.detach().clone()
+    step();save_checkpoint(tmp_path/'checkpoint.pt',model,optimizer,1,{'seed':17})
+    expected=step();parameters=copy.deepcopy(model.state_dict())
+    assert load_checkpoint(tmp_path/'checkpoint.pt',model,optimizer,{'seed':17})==1
+    torch.testing.assert_close(step(),expected,rtol=0,atol=0)
+    for name,p in model.state_dict().items():torch.testing.assert_close(p,parameters[name],rtol=0,atol=0)
+    with pytest.raises(ValueError):load_checkpoint(tmp_path/'checkpoint.pt',model,optimizer,{'seed':18})
+
+
+def test_eviction_quality_is_measured_and_bounded():
+    from cache_quality import cache_quality
+    base=tiny_base();ids=torch.tensor([[1,2,3,4,5,6]])
+    exact=cache_quality(base,ids,0,32)
+    assert exact['max_logit_error']<2e-6 and exact['evictions']==0
+    compressed=cache_quality(base,ids,1,1,'int4')
+    assert compressed['evictions']>0
+    assert compressed['mean_kl_reference_to_cache']>=-1e-6
+    assert 0<=compressed['top1_agreement']<=1
+
+
+def test_reward_configuration_fails_loudly():
+    with pytest.raises(ValueError):verify('1',{'kind':'math','expected':'1','tolerance':'-1'})
+    with pytest.raises(ValueError):verify('1',{'kind':'coding','verifier':'typo'})
+    assert not verify('True**True',{'kind':'math','expected':'1'}).correct
+    task={'kind':'coding','verifier':'restricted_python','cases':[{'args':[0],'expected':[True]}]}
+    assert not verify('def solve(x):\n return [1]',task).correct
+
+
+def test_task_spec_survives_unified_data(tmp_path):
+    import json
+    from unified_data import mixed_examples,normalize_row,task_key,task_split
+    from tiny_models import tokenizer
+    row={'prompt':'Return two','answer':'2','task_spec':{'kind':'math','expected':'2'}}
+    path=tmp_path/'data.jsonl';path.write_text(json.dumps(row)+'\n')
+    split=task_split(task_key(normalize_row(row)),17)
+    sources=[{'name':'local','path':str(path),'weight':1}]
+    example=next(mixed_examples(sources,tokenizer(),split,mode='grpo',prompt_limit=64))
+    assert example['task_spec']==row['task_spec']
+
+
+def test_local_verified_benchmark_suite_and_manifest(tmp_path):
+    import json
+    from benchmark_gos import make_dataset
+    from tiny_models import tokenizer
+    row={'prompt':'Return the number two','answer':'2','task_spec':{'kind':'math','expected':'2'}}
+    path=tmp_path/'tasks.jsonl';path.write_text(json.dumps(row)+'\n')
+    config={'seed':17,'sequence_length':128,'synthetic_tasks':False,'verified_tasks':[str(path)]}
+    rows,audit=make_dataset(config,tokenizer())
+    assert len(rows)==1 and rows[0]['task_spec']==row['task_spec']
+    assert audit['cross_split_pairs']==0
+    tok=tokenizer()
+    assert rows[0]['input_ids'][-1]==tok.eos_token_id  # legacy default
+    tok.add_special_tokens({'additional_special_tokens':['<turn|>']})
+    turn=tok.convert_tokens_to_ids('<turn|>')
+    rows,_=make_dataset(config|{'sft_end_token':'turn'},tok)
+    assert rows[0]['input_ids'][-1]==turn and rows[0]['labels'][-1]==turn  # the end token is supervised
+    with pytest.raises(ValueError):make_dataset(config|{'sft_end_token':'bos'},tok)
+    row['answer']='3';path.write_text(json.dumps(row)+'\n')
+    with pytest.raises(ValueError):make_dataset(config,tokenizer())
+
+
+def test_independent_auditor_detects_corrupted_partition():
+    from scripts.audit_benchmark_manifest import audit
+    rows=[{'prompt':'same task','source':'x','trace_id':'1','split':'train'},
+          {'prompt':'same task','source':'x','trace_id':'1','split':'test'}]
+    report=audit(rows)
+    assert report['cross_partition_pairs']==1 and report['leaks'][0]['same_trace']
+    rows[1]['split']='train';assert audit(rows)['cross_partition_pairs']==0
+
+
+def test_json_overflow_is_not_a_verified_value():
+    from verified_rewards import strict_json
+    with pytest.raises(ValueError):strict_json('{"value":1e999}')
+    with pytest.raises(ValueError):strict_json('{"value":-1e999}')
+    assert not verify('{"value":1e999}',{'kind':'structured','expected':{'value':float('inf')}}).correct
+
+
+def test_thinking_rows_render_with_thinking_prompt(tmp_path):
+    import json
+    from benchmark_gos import make_dataset
+    from tiny_models import tokenizer
+    rows=[{'prompt':'Return the number two','answer':'2','task_spec':{'kind':'math','expected':'2'},'thinking':True},
+          {'prompt':'Return the number three','answer':'3','task_spec':{'kind':'math','expected':'3'}}]
+    path=tmp_path/'tasks.jsonl';path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+    tok=tokenizer();seen={}
+    original=tok.apply_chat_template
+    def spy(messages,**kwargs):
+        seen[messages[0]['content']]=kwargs.get('enable_thinking')
+        return original(messages,**kwargs)
+    tok.apply_chat_template=spy
+    make_dataset({'seed':17,'sequence_length':128,'synthetic_tasks':False,'verified_tasks':[str(path)]},tok)
+    assert seen=={'Return the number two':True,'Return the number three':False}

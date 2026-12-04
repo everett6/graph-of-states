@@ -1,0 +1,80 @@
+{
+  "format_version": 1,
+  "base_path": "/home/everett/.cache/huggingface/hub/models--google--gemma-4-12B-it-qat-q4_0-unquantized/snapshots/b6ed86275a6a5735884e208bfed95b445a684ca2",
+  "seed": 17,
+  "steps": 400,
+  "sequence_length": 640,
+  "learning_rate": 0.0002,
+  "eval_per_kind": 10,
+  "max_new_tokens": 512,
+  "logit_chunk": 4,
+  "depths": [
+    1,
+    4
+  ],
+  "rows_per_source": 8,
+  "validation_rows": 8,
+  "local_data": [],
+  "near_duplicate_threshold": 0.8,
+  "lora_targets": "all-linear",
+  "lora_rank": 8,
+  "lora_learning_rate": 0.0002,
+  "heldout_tasks": [
+    "data/eval/heldout-v2.jsonl"
+  ],
+  "heldout_samples": 4,
+  "heldout_max_new_tokens": 2048,
+  "heldout_temperature": 0.7,
+  "heldout_batch": 4,
+  "heldout_repair": true,
+  "synthetic_tasks": false,
+  "verified_tasks": [
+    "data/train/math-train-640.jsonl"
+  ],
+  "heldout_per_source": {
+    "math500_l45": 80
+  },
+  "extra_variants": [
+    {
+      "name": "recurrent-block18-24-p4",
+      "worker": "recurrent",
+      "overrides": {
+        "recurrent": {
+          "start": 18,
+          "end": 24,
+          "rank": 64,
+          "lora_rank": 16,
+          "max_passes": 4,
+          "pass_weights": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "eval_passes": [
+            1,
+            4
+          ]
+        }
+      }
+    },
+    {
+      "name": "block-lora18-24-p1",
+      "worker": "recurrent",
+      "overrides": {
+        "recurrent": {
+          "start": 18,
+          "end": 24,
+          "rank": 64,
+          "lora_rank": 16,
+          "max_passes": 1,
+          "eval_passes": [
+            1
+          ]
+        }
+      }
+    }
+  ],
+  "heldout_context": 4096,
+  "description": "Uses held-out v2 (v1 had 8 MATH-500 rows near-duplicate to MATH-train prompts, which trip the leak guard at 80 rows). 2048 new tokens: the headroom pass truncated most contest answers at 2048, so 768 was far too short."
+}

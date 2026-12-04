@@ -7,3 +7,6 @@ feature_cache/
 *.pt
 
 .venv-training/
+data/
+lean_env/.lake/
+sandbox_libs/
