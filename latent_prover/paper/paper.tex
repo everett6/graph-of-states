@@ -1,0 +1,257 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{adjustbox}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\newcommand{\pending}[1]{\textcolor{gray}{#1}}
+
+\title{Latent Reasoning for a Lean~4 Prover on One 12\,GB GPU:\\
+Benchmarks of a Graph-of-States Search, a Negative Result for Latent Episodes,\\
+and a Repair Stage Adopted from Current Work}
+\author{Everett Yifan Song}
+\date{December 2026 (interim report; arms marked \pending{pending} are still running)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We build a Lean~4 theorem prover on DeepSeek-Prover-V2-7B, quantized to 4-bit NF4 so that inference
+and training fit one RTX~5070 (12\,GB). A graph-of-states search expands goals, \texttt{have} subgoals
+and stuck proof states, and verifies every candidate in one Lean run per round. On top of the base model
+we add Coconut-style latent episodes, triggered by token entropy, and a hypernetwork that writes
+rank-8 weight updates from each latent thought. These parts are trained by expert iteration on the
+model's own verified Lean Workbook proofs. With the latent parts off, the search proves
+\textbf{75/243 (30.9\%)} of miniF2F-test and \textbf{39/99 (39.4\%)} of a miniF2F-valid subset
+at a budget of 8 samples per problem. The trained prover, with latent episodes on, proves only
+\textbf{7/243 (2.9\%)}. Of the problems where the two disagree, the base model wins 71 and the trained
+prover wins 3 (two-sided sign test $p = 7\times10^{-18}$). On held-out proofs, the latent episodes
+\emph{raise} next-token loss by $0.038 \pm 0.007$ nats/token with the hypernetwork and by
+$0.093 \pm 0.019$ without it; latent episodes lower the loss on 1 of 19 proofs. At inference the
+calibrated trigger fires on nearly every sample until it reaches the episode cap. In this setting,
+latent episodes hurt both loss and pass rate. We describe the evaluation protocol that exposed the
+failure, and a repair stage adapted from APOLLO, whose evaluation is still running.
+\end{abstract}
+
+\section{Introduction}
+Neural theorem provers for Lean~4 now reach 75--88\% on miniF2F-test at pass@32 with 4--8B
+models~\cite{dsp2,goedel2,pythagoras}. Several recent systems also claim gains from reasoning in a
+continuous latent space instead of in tokens. Critiques of latent chain-of-thought find that such
+chains are often not used: deleting the chain leaves predictions unchanged, or only its positions matter,
+not its content~\cite{latenttax}. We asked whether latent episodes help a small Lean prover
+under a consumer-GPU budget, measured only on verified-proof benchmarks with paired controls.
+
+The contributions are:
+(i) a complete open pipeline that fits a 12\,GB GPU: graph search, Lean verification, expert-iteration
+training, conjecture generation, and a held-out ablation;
+(ii) a paired benchmark showing that the trained latent prover is far worse than its base model, and a
+held-out loss ablation showing that latent episodes themselves add loss;
+(iii) a diagnosis: an entropy threshold calibrated on teacher-forced training text fires at nearly every
+step under sampling;
+(iv) a repair stage adapted from APOLLO~\cite{apollo}, and a content-replacement control for the
+ablation; both are under evaluation.
+
+\section{System}
+\paragraph{Base model and hardware.} DeepSeek-Prover-V2-7B~\cite{dsp2} in non-CoT mode, 4-bit NF4
+weights, on an RTX~5070 (12\,GB), with Lean v4.36.0-rc1 and Mathlib. Peak training memory was 8.80\,GB
+and peak evaluation memory 5.41\,GB.
+
+\paragraph{Graph-of-states search.} A node is a goal \texttt{binders : type}, keyed by its normalized
+text, so the same state reached twice is one node. Each round picks the two open nodes with the best
+score $1/\sqrt{\text{visits}+\text{reached}} + \text{share of children proved} - 0.15\,\text{depth}$.
+It samples $n=4$ candidates per round (up to 1024 new tokens each) and drops candidates whose
+\texttt{have} subgoals a SymPy finite check refutes. All candidates, and each subgoal as a standalone
+lemma, are verified in one persistent \texttt{lean --server} run. Proved subgoals become
+\emph{discovered lemmas} that later prompts may use. Goal states quoted in Lean errors become new nodes.
+Each node's best failure, and the openings already tried, are fed back into its next prompt.
+Evaluation uses 2 rounds, so at most 8 samples per problem. A proof counts only if Lean reports no error
+in its span and \texttt{\#print axioms} lists nothing beyond \texttt{propext}, \texttt{Classical.choice}
+and \texttt{Quot.sound}.
+
+\paragraph{Latent episodes and hypernetwork.} Following Coconut~\cite{coconut}, when next-token entropy exceeds a threshold, the
+prover emits \texttt{<bot>} and then feeds back 1--3 latent vectors in place of tokens. Each vector is a
+learned bridge between the last hidden state and a soft mixture of token embeddings. The prover then
+emits \texttt{<eot>}. There are at most 8 episodes per sample. During an episode, a hypernetwork maps each
+thought to rank-8 updates of the attention output projections; the updates stay in place until that
+row's next thought. The threshold is calibrated as the 0.98 quantile of token entropies on the training
+proofs: 0.791 nats from 22{,}653 tokens.
+
+\paragraph{Training.} Expert iteration~\cite{stp}. The base prover attempted 200 Lean Workbook
+problems and proved 84 (42.0\%, 95\% CI 35.4--48.9). The verified proofs became 114 training traces;
+every fifth problem's proofs (19) were held out. One rank-16 LoRA, the latent bridge and the
+hypernetwork were trained on the traces for 2 epochs: gradient accumulation 4, warmup then cosine
+decay, LoRA learning rate $0.25\times$ the base rate. Latent blocks were inserted at the positions the
+calibrated trigger selects.
+
+\paragraph{Solved analogs.} \texttt{CaseMemory} shows each prompt the two verified training proofs
+whose statements are closest under BM25. It replaced Mathlib signature retrieval, which recalled only
+6 of the 232 Mathlib names that our verified proofs use.
+
+\paragraph{Repair, adapted from APOLLO (new, under evaluation).} APOLLO raises a 7B prover from 63.1\%
+to 75.0\% on miniF2F-test. It isolates failing sub-lemmas, applies automatic solvers to them,
+re-queries the model, and reassembles the proof~\cite{apollo}. Our graph search already isolates
+subgoals and re-queries the model, so we add the other two parts.
+(a) Every new goal is tried once with each of \texttt{linarith}, \texttt{nlinarith}, \texttt{omega},
+\texttt{norm\_num}, \texttt{positivity}, \texttt{ring}, \texttt{simp\_all} and \texttt{grind}, plus
+\texttt{nlinarith} with \texttt{sq\_nonneg} hints over real variables. We chose these from the tactics
+that close \texttt{have}s in our own 114 verified proofs. Each tactic is a separate declaration. Lean
+elaborates these in parallel, and a heartbeat timeout in one cannot stop the others; \texttt{first |
+\dots} would not catch it.
+(b) A failed attempt that has proved \texttt{have}s is checked again with each of them closed by
+\texttt{apply Discovered.$\langle$lemma$\rangle$ <;> assumption}.
+
+\section{Evaluation protocol}
+Benchmarks are miniF2F-test (243 problems in our Lean~4 port) and a fixed random 100-problem subset of
+miniF2F-valid (seed 0). Design decisions are tuned on miniF2F-valid only, and benchmark proofs are never
+used for training or as analogs; \texttt{evaluate.py} refuses such files. Arms are compared on the same
+problems. We report the discordant pairs and a two-sided exact sign test, and Wilson 95\% intervals for
+pass rates. The code for each arm is frozen at a commit with \texttt{git archive}.
+
+\section{Results}
+
+\subsection{miniF2F-test}
+\begin{table}[h]
+\centering
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{lrrrr}
+\toprule
+Arm & Proved & Rate (95\% CI) & s/problem & Latent episodes/problem \\
+\midrule
+Base model, latent off & 75/243 & 30.9\% (25.4--36.9) & 85 & 0 \\
+Trained (LoRA + latent + hypernetwork + analogs) & 7/243 & 2.9\% (1.4--5.8) & 131 & 59 (median 60, cap 64) \\
+\pending{Trained, latent off (isolates latent episodes)} & \pending{pending} & & & \pending{0} \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\caption{miniF2F-test, at most 8 samples per problem. Paired: base only 71, trained only 3,
+sign test $p = 7.2\times10^{-18}$.}
+\label{tab:test}
+\end{table}
+
+\begin{table}[h]
+\centering
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{lrr}
+\toprule
+Category & Base & Trained \\
+\midrule
+mathd\_algebra & 38/70 & 4/70 \\
+mathd\_numbertheory & 28/60 & 2/60 \\
+algebra (other) & 4/18 & 1/18 \\
+AMC~12 & 4/44 & 0/44 \\
+IMO & 1/19 & 0/19 \\
+AIME & 0/15 & 0/15 \\
+induction / numbertheory / other & 0/17 & 0/17 \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\caption{miniF2F-test by source. The base model solves mainly MATH-derived problems.}
+\end{table}
+
+For reference, DeepSeek-Prover-V2-7B is reported at 75.6\% pass@32 in non-CoT mode~\cite{dsp2}. Our base
+arm differs in four ways, any of which may explain part of the gap: 4-bit weights, at most 8 samples,
+at most 1024 new tokens, and our own Lean~4 port of the statements.
+
+\subsection{Held-out loss ablation}
+The same trained weights score the 19 held-out proofs in three arms, with latent blocks at the same
+positions so that the same tokens are scored. Seventeen of the 19 proofs received at least one block.
+
+\begin{table}[h]
+\centering
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{lrrr}
+\toprule
+Arm & Loss/token & $\Delta$ vs latent off (mean $\pm$ s.e.) & Proofs better \\
+\midrule
+Latent off & 0.126 & --- & --- \\
+Latent, hypernetwork off & 0.230 & $+0.093 \pm 0.019$ & 0/19 \\
+Latent + hypernetwork & 0.165 & $+0.038 \pm 0.007$ & 1/19 \\
+\pending{Latent + hypernetwork, random thoughts} & \pending{---} & \pending{see \S\ref{sec:next}} & \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\caption{Held-out next-token loss (nats). Latent episodes raise the loss; the hypernetwork removes
+about 60\% of the damage done by the latent bridge, but not all of it.}
+\end{table}
+
+\subsection{Self-posed conjectures}
+The trained prover posed 80 statements from Lean Workbook seeds using Polya-style moves. Lean judged
+47 ill-formed; 14 were unparsable, 10 duplicates, 4 trivial (closed by \texttt{exact?} or a cheap
+tactic), and 5 open. None of the 5 open statements was proved within 2 search rounds.
+
+\subsection{miniF2F-valid A/B (in progress)}
+\begin{table}[h]
+\centering
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{llr}
+\toprule
+Arm & Change & Proved \\
+\midrule
+A & 10 retrieved Mathlib signatures in the prompt (commit 0807a39) & 39/99 (39.4\%, CI 30.3--49.2) \\
+\pending{B} & \pending{no retrieval (98d8873)} & \pending{pending} \\
+\pending{C} & \pending{2 solved analogs (98d8873)} & \pending{pending} \\
+\pending{D} & \pending{C + automation and repair (de19606)} & \pending{pending} \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\caption{Latent off, 100 fixed miniF2F-valid problems. Arm A stopped at 99/100 when the job queue was
+killed; it resumes before B--D run.}
+\end{table}
+
+\section{Discussion}
+\paragraph{Why the trained prover fails.} Two measurements point at the latent episodes.
+First, at the same token positions they raise held-out loss on 18 of 19 proofs.
+Second, at inference the trigger is badly miscalibrated. The 0.98 entropy quantile of teacher-forced
+training text (0.791 nats) is exceeded so often under temperature-0.8 sampling that every sample
+reaches the cap of 8 episodes. Each problem therefore received 59 episodes on average, compared with
+the 2\% of steps the calibration intended.
+The trained arm also differs from the base arm in its LoRA weights and in showing solved analogs, so
+Table~\ref{tab:test} alone does not attribute the drop to the latent episodes. The pending
+\emph{trained, latent off} arm on the same 243 problems separates the latent episodes from the LoRA and
+the analogs.
+
+\paragraph{Relation to the latent-CoT critique.} Deleting the chain \emph{lowers} loss here, so
+the critique's question of whether the chain's content is used (versus its positions) does not even
+arise. We nonetheless added the content-replacement arm: random thoughts with the same positions,
+step counts and norms. It is the test any future positive deletion result must pass~\cite{latenttax}.
+
+\paragraph{What does work.} The token-level search with Lean feedback proves 30.9\% of miniF2F-test
+and 39.4\% of miniF2F-valid at 8 samples on consumer hardware, in about 85\,s per problem. Each piece
+we keep is cheap and verified by Lean: subgoal lemmas, hindsight traces, and the repair stage.
+Model-agnostic additions from the literature therefore look more promising at this budget than new
+learned latent parts.
+
+\section{Limitations}
+The training set is small: 114 traces from one expert-iteration round. The held-out set has only 19
+proofs. Each arm is a single run with stochastic sampling, though pairing problems removes problem
+difficulty from the comparison. The comparison with published numbers is not like for like (sample
+budget, quantization, statement port). The repair stage and the content control have passed CPU tests
+with a simulated Lean, but no benchmark number for them exists yet.
+
+\section{Next steps}\label{sec:next}
+(1) Finish the miniF2F-valid arms B--D and the trained, latent-off arm, then update this report.
+(2) Recalibrate the trigger on \emph{sampled} entropies, or remove latent episodes unless the
+deletion and content tests both favour them.
+(3) Evaluate Pythagoras-Prover-4B~\cite{pythagoras} (86.1\% pass@32 reported) as a base model in
+the same search; the weights are downloading.
+(4) Let repair also replace a failing final step, chosen by its error line, if repairs of
+\texttt{have} steps alone prove few roots.
+
+\section*{Reproducibility}
+Code: branch \texttt{latent-prover}; \texttt{pipeline.sh} runs collection, training, ablation,
+conjectures and both miniF2F-test arms; \texttt{runs/ab/run3.sh} runs the miniF2F-valid arms. Each
+problem's result (proved, seconds, latent episodes, proof text) is one JSON line in
+\texttt{runs/*.jsonl}.
+
+\begin{thebibliography}{9}
+\bibitem{dsp2} Z.~Z.~Ren et al. DeepSeek-Prover-V2: Advancing formal mathematical reasoning via
+reinforcement learning for subgoal decomposition. arXiv:2504.21801, 2025.
+\bibitem{goedel2} Y.~Lin et al. Goedel-Prover-V2: Scaling formal theorem proving with scaffolded data
+synthesis and self-correction. arXiv:2508.03613, 2025.
+\bibitem{pythagoras} Pythagoras-LM. Pythagoras-Prover-4B.
+\url{https://huggingface.co/Pythagoras-LM/Pythagoras-Prover-4B}, 2026.
+\bibitem{apollo} A.~Ospanov, F.~Farnia, R.~Yousefzadeh. APOLLO: Automated LLM and Lean collaboration
+for advanced formal reasoning. arXiv:2505.05758, 2025.
+\bibitem{latenttax} Does latent chain-of-thought actually reason? A single, unifying taxonomy for
+latent reasoning. arXiv:2610.21182, 2026.
+\bibitem{stp} K.~Dong, T.~Ma. STP: Self-play LLM theorem provers with iterative conjecturing and
+proving. 2025.
+\bibitem{coconut} S.~Hao et al. Training large language models to reason in a continuous latent
+space (Coconut). arXiv:2412.06769, 2024.
+\end{thebibliography}
+\end{document}
