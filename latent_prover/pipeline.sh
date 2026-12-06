@@ -20,7 +20,7 @@ for line in open(sys.argv[1]):  # by problem: a subgoal is named <problem>_<crc3
     name = re.sub(r"_[0-9a-f]{8}$", "", re.search(r"theorem (\S+)", json.loads(line)["completion"]).group(1))
     (held if zlib.crc32(name.encode()) % 5 == 0 else train).write(line)
 ' $R/lw-traces.jsonl $R/lw-train.jsonl $R/lw-heldout.jsonl &&
-$PY train_bridge.py --data $R/lw-train.jsonl --out $R/ckpt-lw --epochs 2 --grad-accum 4 > $R/train.log 2>&1
+$PY train_bridge.py --data $R/lw-train.jsonl --out $R/ckpt-lw --epochs 2 --grad-accum 4 --latent-only > $R/train.log 2>&1
 TRAIN_RC=$?
 echo "train exit $TRAIN_RC" >> $R/pipeline.log
 if [ "$TRAIN_RC" -eq 0 ] && [ -f "$R/ckpt-lw/latent.pt" ]; then

@@ -604,3 +604,25 @@ def test_gpu_vram_and_end_to_end_proof(tmp_path, monkeypatch):
           f'peak VRAM allocated {peak_alloc / 1e9:.2f} GB, reserved {peak_reserved / 1e9:.2f} GB')
     assert proof is not None and novel < plain
     assert peak_reserved < 10e9
+
+
+def test_early_stop_only_when_the_full_sign_test_verdict_is_fixed():
+    from evaluate import settled, sign_p, verdict
+    assert sign_p(0, 0) == 1.0 and abs(sign_p(0, 6) - 2 / 64) < 1e-12
+    assert verdict(0, 6, 0.05) == 'worse' and verdict(3, 3, 0.05) == 'no difference'
+    assert settled(0, 6, 0, 0.05) == 'worse'
+    assert settled(0, 6, 1, 0.05) is None  # one more win would make it 1/6, p = 0.125
+    assert settled(0, 20, 3, 0.05) == 'worse'
+    assert settled(5, 5, 2, 0.05) == 'no difference'
+    assert settled(5, 5, 10, 0.05) is None
+
+
+def test_latent_only_drops_rows_below_the_trigger(tiny, tmp_path):
+    rows = [{'prompt': 'Prove: ', 'completion': 'theorem t : 1 = 1 := by rfl'}]
+    logs = []
+    train(tiny_prover(tiny.tok), rows, tmp_path / 'a', max_len=64, trigger_quantile=0.0, latent_only=True,
+          log=logs.append)
+    assert 'latent-only: kept 1 of 1 rows with a token above the trigger' in logs
+    with pytest.raises(ValueError, match='latent trigger'):  # quantile 1.0 = the max: no token is strictly above
+        train(tiny_prover(tiny.tok), rows, tmp_path / 'b', max_len=64, trigger_quantile=1.0, latent_only=True,
+              log=lambda *_: None)

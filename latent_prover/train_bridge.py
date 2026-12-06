@@ -154,14 +154,20 @@ def lr_scale(step, total, warmup):
 
 
 def train(prover, rows, out, epochs=1, lr=2e-4, max_len=768, max_blocks=4, trigger_quantile=0.98,
-          grad_accum=4, lora_lr=None, seed=0, log=print):
+          grad_accum=4, lora_lr=None, seed=0, latent_only=False, log=print):
     if grad_accum < 1:
         raise ValueError('grad_accum must be >= 1')
     # The latent trigger is set from the data and saved with the adapter: the model is rarely unsure on its own
     # proofs, and a fixed 2.2 nats put a latent block in 1 of 46 training steps (latent parts barely trained).
-    ents = torch.cat([completion_entropy(prover, *encode(prover, row, max_len))[1:].float() for row in rows])
+    per_row = [completion_entropy(prover, *encode(prover, row, max_len))[1:].float() for row in rows]
+    ents = torch.cat(per_row)
     prover.entropy_threshold = torch.quantile(ents, trigger_quantile).item()
     log(f'entropy threshold {prover.entropy_threshold:.3f} nats (quantile {trigger_quantile} of {len(ents)} tokens)')
+    if latent_only:  # a proof the model never hesitates on has no latent block: it trains only LoRA
+        rows = [row for row, e in zip(rows, per_row) if len(e) and e.max() > prover.entropy_threshold]
+        log(f'latent-only: kept {len(rows)} of {len(per_row)} rows with a token above the trigger')
+        if not rows:
+            raise ValueError('no training row reaches the latent trigger')
     prover.model = get_peft_model(prover.model, LoraConfig(
         r=16, lora_alpha=32, lora_dropout=0.0, task_type='CAUSAL_LM',
         target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']))
@@ -218,11 +224,13 @@ def main():
     ap.add_argument('--grad-accum', type=int, default=4)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--max-len', type=int, default=768)
+    ap.add_argument('--latent-only', action='store_true',
+                    help='train only on rows with at least one token above the latent trigger')
     args = ap.parse_args()
     rows = [json.loads(line) for line in open(args.data) if line.strip()]
     prover = HybridLatentProver.from_pretrained(args.model)
     train(prover, rows, args.out, args.epochs, args.lr, args.max_len,
-          grad_accum=args.grad_accum, lora_lr=args.lora_lr, seed=args.seed)
+          grad_accum=args.grad_accum, lora_lr=args.lora_lr, seed=args.seed, latent_only=args.latent_only)
     vram = f'; peak VRAM {torch.cuda.max_memory_allocated() / 1e9:.2f} GB' if torch.cuda.is_available() else ''
     print(f'saved to {args.out}{vram}')
 
