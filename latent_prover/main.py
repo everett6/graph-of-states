@@ -108,20 +108,22 @@ def automation(binders):
     return AUTO + ((f'nlinarith [{hints}]',) if hints else ())
 
 
+def chat(tok, text):
+    if not tok.chat_template:
+        return text
+    return tok.apply_chat_template([{'role': 'user', 'content': text}], tokenize=False,
+                                   add_generation_prompt=True, enable_thinking=False)
+
+
 def build_prompt(tok, statement, lemmas, feedback, analogs=()):
     """The chat-formatted prompt: statement, solved analogs, lemmas, feedback."""
-    def chat(text):
-        if not tok.chat_template:
-            return text
-        return tok.apply_chat_template([{'role': 'user', 'content': text}], tokenize=False,
-                                       add_generation_prompt=True, enable_thinking=False)
     context = ''
     if analogs:
         context += '\nVerified proofs of similar theorems; reuse their methods where they fit:\n' + ''.join(
             f'```lean4\n{a}\n```\n' for a in analogs)
     if lemmas:
         context += '\nLemmas that may help:\n' + '\n'.join(lemmas) + '\n'
-    return chat(PROMPT.format(statement=statement, context=context, feedback=feedback))
+    return chat(tok, PROMPT.format(statement=statement, context=context, feedback=feedback))
 
 
 def failure_note(binders, typ, tactics, result):

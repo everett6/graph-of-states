@@ -117,6 +117,24 @@ def test_finite_check_filters_false_conjectures():
     assert finite_check('(x : ℝ)', 'x ^ (1 - 2) = 1') == (None, None)
 
 
+def test_verify_many_needs_allowed_axioms_and_an_elaborated_declaration(monkeypatch):
+    # each decl spans ['', theorem, tactic, #print axioms]: lines 0-3, 4-7, 8-11, 12-15
+    monkeypatch.setattr(verifier, 'lean_messages', lambda body, timeout: [
+        (3, 'information', "'good' depends on axioms: [propext, Classical.choice, Quot.sound]"),
+        (6, 'warning', "declaration uses 'sorry'"), (7, 'information', "'cheat' depends on axioms: [propext, sorryAx]"),
+        (15, 'information', "'pure' does not depend on any axioms")])  # 'swallowed' never printed its axioms
+    good, cheat, swallowed, pure = verify_many([(n, f'theorem {n} : True := by\n  trivial')
+                                                for n in ('good', 'cheat', 'swallowed', 'pure')])
+    assert good.ok and pure.ok
+    assert not cheat.ok and "uses disallowed axioms: ['sorryAx']" in cheat.errors
+    assert not swallowed.ok and 'not elaborated' in swallowed.errors[0]
+
+
+def test_batched_rows_share_one_prompt_prefill(tiny):
+    one = tiny.generate('lemma x', n=1, max_new_tokens=12, temperature=0)[0]
+    assert all(o['ids'] == one['ids'] for o in tiny.generate('lemma x', n=3, max_new_tokens=12, temperature=0))
+
+
 def test_proof_text_cannot_add_commands_that_change_later_checks(monkeypatch):
     monkeypatch.setattr(verifier, 'lean_messages', lambda body, timeout: [])  # nothing may reach Lean
     stmt = 'theorem t (x : ℝ) : x = x := by\n'
@@ -622,11 +640,12 @@ def test_early_stop_only_when_the_full_sign_test_verdict_is_fixed():
     from evaluate import settled, sign_p, verdict
     assert sign_p(0, 0) == 1.0 and abs(sign_p(0, 6) - 2 / 64) < 1e-12
     assert verdict(0, 6, 0.05) == 'worse' and verdict(3, 3, 0.05) == 'no difference'
-    assert settled(0, 6, 0, 0.05) == 'worse'
-    assert settled(0, 6, 1, 0.05) is None  # one more win would make it 1/6, p = 0.125
-    assert settled(0, 20, 3, 0.05) == 'worse'
-    assert settled(5, 5, 2, 0.05) == 'no difference'
-    assert settled(5, 5, 10, 0.05) is None
+    assert settled(0, 6, 0, 0, 0.05) == 'worse'
+    assert settled(0, 6, 1, 0, 0.05) is None  # one more win would make it 1/6, p = 0.125
+    assert settled(0, 6, 0, 5, 0.05) == 'worse'  # problems the other arm proved can only add losses
+    assert settled(0, 20, 3, 3, 0.05) == 'worse'
+    assert settled(5, 5, 1, 1, 0.05) == 'no difference'
+    assert settled(5, 5, 10, 10, 0.05) is None  # 15 wins to 5: p = 0.041
 
 
 def test_latent_only_drops_rows_below_the_trigger(tiny, tmp_path):

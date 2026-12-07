@@ -82,7 +82,8 @@ def _code_ok(qs, _cache={}):
 
 
 def _groups_ok(K):
-    return (K // 64) % 4 == 0  # every GROUP x SPLIT_K tiling covers K exactly
+    # bitsandbytes blocks the flattened weight: rows must hold whole 64-blocks, and 4 | K/64 for every tiling
+    return K % 256 == 0
 
 
 def supported(x, weight):

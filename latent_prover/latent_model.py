@@ -283,8 +283,9 @@ class HybridLatentProver(nn.Module):
 
     def _generate(self, prompt_embeds, n, max_new_tokens, temperature, top_p, tool, avoid=None):
         cache = DynamicCache()
-        h, logits = self.step(prompt_embeds.expand(n, -1, -1), cache)
-        h, logits = h[:, -1], logits[:, -1]
+        h, logits = self.step(prompt_embeds, cache)  # the prompt once, not once per row
+        cache.batch_repeat_interleave(n)
+        h, logits = h[:, -1].expand(n, -1), logits[:, -1].expand(n, -1)
         self.hyper.reset(n)
         out, queue, lengths = [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)]
         episodes, trigger_ent, tool_calls, done = [0] * n, [[] for _ in range(n)], [0] * n, [False] * n

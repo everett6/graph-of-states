@@ -27,7 +27,7 @@ from pathlib import Path
 import main
 from latent_model import HybridLatentProver
 from library import LemmaLibrary
-from main import parse_statement
+from main import chat, parse_statement
 from search import state_key
 from verifier import verify_many
 
@@ -52,12 +52,6 @@ PROMPT = """Here are two Lean 4 theorems:
 already in Mathlib. Give only the statement, ending in `:= by sorry`, in one ```lean4 block."""
 START = '```lean4\ntheorem '  # reply starts in the Lean block: its prose plan alone overran 384 tokens
 EASY = 'first | (simp; done) | omega | (norm_num; done) | linarith | exact?'  # exact?: already in Mathlib
-
-
-def chat(tok, text):
-    if not tok.chat_template:
-        return text
-    return tok.apply_chat_template([{'role': 'user', 'content': text}], tokenize=False, add_generation_prompt=True)
 
 
 def parse_conjecture(text):

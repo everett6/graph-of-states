@@ -35,10 +35,10 @@ def verdict(wins, losses, alpha):
         'worse' if losses > wins and sign_p(wins, losses) < alpha else 'no difference'
 
 
-def settled(wins, losses, remaining, alpha):
-    """The final verdict if every way the remaining problems can go gives the same one, else None."""
-    seen = {verdict(wins + a, losses + b, alpha) for a, b in product(range(remaining + 1), repeat=2)
-            if a + b <= remaining}
+def settled(wins, losses, can_win, can_lose, alpha):
+    """The final verdict if every way the remaining problems can go gives the same one, else None. can_win:
+    remaining problems the other arm failed (only those can become wins); can_lose: those it proved."""
+    seen = {verdict(wins + a, losses + b, alpha) for a, b in product(range(can_win + 1), range(can_lose + 1))}
     return seen.pop() if len(seen) == 1 else None
 
 
@@ -97,7 +97,8 @@ def run():
             ours = {r['id']: r['proved'] for r in map(json.loads, out.read_text().splitlines()) if r['id'] in base}
             wins = sum(p and not base[i] for i, p in ours.items())
             losses = sum(base[i] and not p for i, p in ours.items())
-            final = settled(wins, losses, sum(row['id'] not in ours for row in rows), args.alpha)
+            left = [base[row['id']] for row in rows if row['id'] not in ours]
+            final = settled(wins, losses, left.count(False), left.count(True), args.alpha)
             if final:
                 print(f'early stop: verdict vs --against settled as "{final}" (wins {wins}, losses {losses}, '
                       f'{len(ours)}/{len(rows)} problems run)', flush=True)
