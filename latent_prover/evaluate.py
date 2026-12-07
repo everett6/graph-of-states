@@ -51,12 +51,17 @@ def run():
     main.model_arguments(ap)
     ap.add_argument('--adapter')
     ap.add_argument('--rounds', type=int, default=2)
+    ap.add_argument('--n', type=int, default=4, help='candidates per round, split across the beam (2 goals)')
+    ap.add_argument('--triton', action='store_true', help='decode matmuls of 8-16 rows through triton_nf4')
     ap.add_argument('--entropy-threshold', type=float, help='latent trigger in nats (default: the adapter\'s calibrated value, else 2.2); 1e9 turns it off')
     ap.add_argument('--latent-noise', type=float, default=0.1)
     ap.add_argument('--cases', help='traces JSONL of training proofs shown as solved analogs (library.CaseMemory)')
     ap.add_argument('--against', help="finished arm's --out JSONL: stop once the paired verdict is settled")
     ap.add_argument('--alpha', type=float, default=0.05)
     args = ap.parse_args()
+    if args.triton:
+        import triton_nf4
+        triton_nf4.install()
     if args.cases and 'minif2f' in args.cases.lower():
         ap.error('--cases must hold training proofs: benchmark proofs in the prompt leak answers')
     main.TRACES = Path(args.traces)
@@ -77,7 +82,7 @@ def run():
         spec, start, logs = json.loads(row['task_spec']), time.time(), []
         with tempfile.TemporaryDirectory() as tmp:
             proof = main.prove(spec['statement'], prover, LemmaLibrary(Path(tmp) / 'discovered.lean'),
-                               rounds=args.rounds, opens=spec.get('opens', ''), log=logs.append, cases=cases)
+                               rounds=args.rounds, n=args.n, opens=spec.get('opens', ''), log=logs.append, cases=cases)
         episodes = sum(int(x) for line in logs for m in [re.search(r'latent episodes \[([^\]]*)\]', line)]
                        if m for x in m.group(1).split(',') if x.strip())
         cut = [tuple(map(int, m.groups())) for line in logs for m in [re.search(r'truncated (\d+)/(\d+)', line)] if m]
