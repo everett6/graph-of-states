@@ -626,3 +626,23 @@ def test_latent_only_drops_rows_below_the_trigger(tiny, tmp_path):
     with pytest.raises(ValueError, match='latent trigger'):  # quantile 1.0 = the max: no token is strictly above
         train(tiny_prover(tiny.tok), rows, tmp_path / 'b', max_len=64, trigger_quantile=1.0, latent_only=True,
               log=lambda *_: None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
+def test_triton_nf4_matches_bitsandbytes_dequantized_weights():
+    import bitsandbytes as bnb
+    from triton_nf4 import nf4_matmul, supported
+    torch.manual_seed(0)
+    lin = bnb.nn.Linear4bit(1024, 384, bias=False, compute_dtype=torch.bfloat16, quant_type='nf4',
+                            compress_statistics=True)
+    lin.weight = bnb.nn.Params4bit(torch.randn(384, 1024) * 0.02, requires_grad=False, quant_type='nf4',
+                                   compress_statistics=True)
+    lin = lin.cuda()
+    ref_w = bnb.functional.dequantize_4bit(lin.weight.data, lin.weight.quant_state).float()
+    for rows in (1, 3, 8, 16):
+        x = torch.randn(rows, 1024, device='cuda', dtype=torch.bfloat16)
+        with torch.no_grad():
+            assert supported(x, lin.weight) == (rows >= 8)  # dispatch only where it beats bitsandbytes
+            ref = x.float() @ ref_w.T
+            assert (nf4_matmul(x, lin.weight).float() - ref).abs().max() < 1e-2 * ref.abs().max()
+    assert not supported(torch.randn(17, 1024, device='cuda'), lin.weight)  # prefill stays on bitsandbytes
