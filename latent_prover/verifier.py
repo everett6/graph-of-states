@@ -23,7 +23,12 @@ ALLOWED_AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
 # Model text is a tactic block; these let it escape the checked statement or the kernel.
 BANNED = re.compile(r'\b(sorry|admit|axiom|unsafe|implemented_by|extern|opaque|native_decide|run_cmd|run_tac'
                     r'|elab|macro|syntax|notation|initialize)\b|set_option\s+debug|#(eval|exit|print|reduce)\b'
-                    r'|^\s*(end|namespace|section)\b', re.M)
+                    r'|^\s*(end|namespace|section)\b'
+                    # a new command after the proof (decl() indents model text) would change how later checks
+                    # in the same file, and every later preamble, read their statements: `instance : OfNat ℝ 2`
+                    r'|^[ \t]+(?:@\[[^\n]*?\]\s*)?(?:(?:private|protected|noncomputable|local|scoped)\s+)*'
+                    r'(instance|attribute|deriving|def|abbrev|theorem|lemma|example|structure|class|inductive'
+                    r'|universe|variable)\b', re.M)
 
 
 @dataclass

@@ -113,6 +113,18 @@ def test_finite_check_filters_false_conjectures():
     assert finite_check('(x : ℝ)', 'x / x = 1') == (True, None)
     assert finite_check('(a b : ℕ)', 'a - b + b = a') == (None, None)  # truncated ℕ subtraction
     assert finite_check('(f : ℕ → ℕ) (n : ℕ)', 'f n = n') == (None, None)
+    assert finite_check('(x : ℝ)', 'x ^ (1/2) = 1') == (None, None)  # Lean: 1/2 = 0 in the ℕ exponent
+    assert finite_check('(x : ℝ)', 'x ^ (1 - 2) = 1') == (None, None)
+
+
+def test_proof_text_cannot_add_commands_that_change_later_checks(monkeypatch):
+    monkeypatch.setattr(verifier, 'lean_messages', lambda body, timeout: [])  # nothing may reach Lean
+    stmt = 'theorem t (x : ℝ) : x = x := by\n'
+    for injected in ('  rfl\n  instance : OfNat ℝ 2 := ⟨3⟩', '  rfl\n  attribute [simp] mul_comm',
+                     '  rfl\n  @[simp] theorem two : (2 : ℝ) = 3 := sorry'):
+        res, = verify_many([('t', stmt + injected)])
+        assert not res.ok and res.errors[0].startswith('rejected')
+    assert not verifier.BANNED.search(stmt + '  haveI : Fact (0 < 2) := ⟨by norm_num⟩\n  rfl')
 
 
 def test_statement_and_proof_parsing():

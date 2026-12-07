@@ -5,6 +5,7 @@ Then a CUDA kernel breakdown of 64 batched decode steps.
 """
 import argparse
 import json
+import os
 import tempfile
 import time
 from collections import defaultdict
@@ -44,6 +45,7 @@ def run():
         import triton_nf4
         triton_nf4.install()
     prover = HybridLatentProver.from_pretrained(args.model, adapter=args.adapter, entropy_threshold=args.entropy_threshold)
+    main.TRACES = Path(os.devnull)  # benchmark proofs must never land in the default training file
     prover.step = timed('decoder forward', prover.step, sync=True)
     prover.generate = timed('generate (total)', prover.generate, sync=True)
     main.verify_many = timed('lean verify', main.verify_many)

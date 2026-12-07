@@ -101,10 +101,10 @@ def finite_check(binders, prop, values=range(1, 6), max_vars=4):
             hyps.append(typ)
     if not kinds or len(kinds) > max_vars:
         return None, None
-    # Lean's ℕ subtraction truncates, ℕ/ℤ division and ℤ % round differently, x/0 = 0: SymPy would not.
+    # Lean's ℕ subtraction truncates (exponents are ℕ too), ℕ/ℤ division and ℤ % round differently, x/0 = 0: SymPy would not.
     used, types = ' '.join([prop, *hyps]), set(kinds.values())
     if ((('-' in used or '/' in used) and 'nat' in types) or ('/' in used and 'int' in types)
-            or ('%' in used and types != {'nat'})):
+            or ('%' in used and types != {'nat'}) or re.search(r'\^\s*\(', used)):  # x ^ (1/2): ℕ exponent, = x ^ 0
         return None, None
     symbols = {name: sympy.Symbol(name) for name in kinds}
     goal, *conds = [parse_relation(p, symbols) for p in [prop, *hyps]]
